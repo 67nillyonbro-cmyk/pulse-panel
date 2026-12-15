@@ -1,0 +1,1469 @@
+// ===== Panel.cs =====
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Management;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+
+partial class PanelApp : Form {
+    static Color Ink=Color.FromArgb(9,11,20), Surface=Color.FromArgb(22,25,43), Mint=Color.FromArgb(17,237,239), Blue=Color.FromArgb(188,180,255);
+    Panel body=new Panel(); FlowLayoutPanel nav=new FlowLayoutPanel(); Label status=new Label();
+    List<Panel> pages=new List<Panel>(); int active=-1;
+    System.Windows.Forms.Timer clock=new System.Windows.Forms.Timer();
+    [STAThread] static void Main(string[] args){
+        if(args.Length>0 && args[0]=="--boost"){Environment.ExitCode=GpuFans.Worker(args);return;}
+        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+        Application.ThreadException+=(s,e)=>MessageBox.Show(e.Exception.Message,"Pulse Panel");
+        System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        using(var app=new PanelApp()){
+            if(args.Contains("--self-test")){
+                app.ShowInTaskbar=false;app.Opacity=0;
+                app.Shown+=(s,e)=>app.BeginInvoke(new Action(()=>{
+                    try{app.RunTest();}catch(Exception ex){Console.Error.WriteLine(ex);Environment.ExitCode=1;}
+                    finally{app.Close();}
+                }));
+            }
+            Application.Run(app);
+        }
+    }
+    public PanelApp(){
+        SuspendLayout();AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;DoubleBuffered=true; Text="Pulse Panel 1.7"; BackColor=Ink; ForeColor=Color.WhiteSmoke; Font=new Font("Segoe UI",10);
+        MinimumSize=new Size(1000,640); Size=new Size(1220,770); StartPosition=FormStartPosition.CenterScreen;
+        body.Dock=DockStyle.Fill; body.Padding=new Padding(20,10,20,10); Controls.Add(body);
+        status.Dock=DockStyle.Bottom; status.Height=34; status.Padding=new Padding(21,5,0,0); status.ForeColor=Blue; Controls.Add(status);
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        nav.Dock=DockStyle.Left;nav.Width=178;nav.BackColor=Color.FromArgb(15,16,32);nav.Padding=new Padding(12,20,8,0);
+        nav.FlowDirection=FlowDirection.TopDown;nav.WrapContents=false;nav.AutoScroll=true;Controls.Add(nav);
+        var brand=new Panel{Width=151,Height=99};
+        using(var stream=typeof(PanelApp).Assembly.GetManifestResourceStream("brand")){
+            var pic=new SmoothLogo{Size=new Size(52,52),SizeMode=PictureBoxSizeMode.Zoom,Image=new Bitmap(stream)};brand.Controls.Add(pic);
+        }
+        var wordmark=LabelText("Pulse Panel",Color.White);wordmark.Location=new Point(0,55);wordmark.Font=new Font("Segoe UI",16,FontStyle.Bold);brand.Controls.Add(wordmark);nav.Controls.Add(brand);
+        var mast=new Panel{Dock=DockStyle.Top,Height=87,Padding=new Padding(22,13,8,6)};Controls.Add(mast);mast.SendToBack();nav.SendToBack();
+        pageTitle.Dock=DockStyle.Fill;pageTitle.Font=new Font("Segoe UI",24,FontStyle.Bold);pageTitle.TextAlign=ContentAlignment.MiddleLeft;mast.Controls.Add(pageTitle);
+        var stripe=new Panel{Dock=DockStyle.Bottom,Height=3};stripe.Paint+=(s,e)=>{if(stripe.Width>0)using(var brush=new System.Drawing.Drawing2D.LinearGradientBrush(stripe.ClientRectangle,Mint,Color.FromArgb(149,66,255),0f))e.Graphics.FillRectangle(brush,stripe.ClientRectangle);};mast.Controls.Add(stripe);
+        foreach(string title in new[]{"Programs","Hardware","Monitoring","Files","Macros & Clicker","Key Binds","AI Assistant","Account & Sync"}){
+            int i=pages.Count; var p=new Panel{Dock=DockStyle.Fill}; body.Controls.Add(p); pages.Add(p);
+            var link=Btn(nav,title,()=>ShowPage(i));link.AutoSize=false;link.Size=new Size(148,44);link.TextAlign=ContentAlignment.MiddleLeft;link.Font=new Font("Segoe UI",11,FontStyle.Bold);link.Margin=new Padding(0,3,0,3);
+        }
+        Programs(); Hardware(); MonitorPage(); FilesPage(); InputPages(); AssistantPage(); AccountsPage(); ShowPage(0);
+        clock.Interval=3000; clock.Tick+=(s,e)=>Tick(); Shown+=(s,e)=>{RefreshProcesses();clock.Start();LoadThreats();DiscoverControls();};
+        FormClosing+=(s,e)=>{closing=true;if(releaseBoost!=null)releaseBoost.Set();}; FormClosed+=(s,e)=>clock.Dispose();ResumeLayout(true);
+    }
+    readonly Label pageTitle=new Label{UseMnemonic=false};
+    void Tick(){if(active==2)RefreshMonitor();}
+    void ShowPage(int i){if(active==i)return;int prior=active;body.SuspendLayout();active=i; for(int j=0;j<pages.Count;j++){pages[j].Visible=i==j;nav.Controls[j+1].ForeColor=i==j?Ink:Blue;nav.Controls[j+1].BackColor=i==j?Mint:Surface;} body.ResumeLayout(true);pageTitle.Text=new[]{"Open applications","Hardware control","System monitoring","File explorer","Macros & clicker","Key binds","Windows AI assistant","Account & sync"}[i];Note("");if(i==1){DetectHardware();DiscoverControls();}if(i==0 && prior>=0){RefreshProcesses();LoadThreats();}if(IsHandleCreated)Tick();}
+    void Note(string s){status.Text=s;}
+    static Label LabelText(string s,Color color){return new Label{AutoSize=true,Text=s,ForeColor=color,Margin=new Padding(4,9,10,0)};}
+    static Button Btn(Control parent,string s,Action action){
+        var b=new RoundedButton{Text=s,AutoSize=true,Height=32,FlatStyle=FlatStyle.Flat,BackColor=Surface,ForeColor=Color.WhiteSmoke,Cursor=Cursors.Hand,Padding=new Padding(7,1,7,1)};
+        b.FlatAppearance.BorderColor=Color.FromArgb(74,75,112);b.FlatAppearance.MouseOverBackColor=Color.FromArgb(95,81,158); b.Click+=(x,e)=>{try{action();}catch(Exception ex){MessageBox.Show(ex.Message,"Pulse Panel");}}; parent.Controls.Add(b);return b;
+    }
+    static FlowLayoutPanel Bar(Control p,int height){var f=new FlowLayoutPanel{Dock=DockStyle.Top,Height=height,Padding=new Padding(0,5,0,0)};p.Controls.Add(f);f.SendToBack();return f;}
+    static GraphicsPath Rounded(RectangleF bounds,float radius){
+        var path=new GraphicsPath();
+        float d=Math.Min(2*radius,Math.Min(bounds.Width,bounds.Height));
+        path.AddArc(bounds.Left,bounds.Top,d,d,180,90);
+        path.AddArc(bounds.Right-d,bounds.Top,d,d,270,90);
+        path.AddArc(bounds.Right-d,bounds.Bottom-d,d,d,0,90);
+        path.AddArc(bounds.Left,bounds.Bottom-d,d,d,90,90);
+        path.CloseFigure();return path;
+    }
+    sealed class SmoothLogo : PictureBox{
+        protected override void OnPaint(PaintEventArgs e){
+            if(Image==null)return;
+            e.Graphics.InterpolationMode=InterpolationMode.HighQualityBicubic;
+            e.Graphics.PixelOffsetMode=PixelOffsetMode.HighQuality;
+            e.Graphics.DrawImage(Image,ClientRectangle);
+        }
+    }
+    sealed class RoundedButton : Button{
+        bool over,down;
+        public RoundedButton(){DoubleBuffered=true;}
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);over=true;Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);over=false;Invalidate();}
+        protected override void OnMouseDown(MouseEventArgs e){base.OnMouseDown(e);down=e.Button==MouseButtons.Left;Invalidate();}
+        protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
+        protected override void OnPaint(PaintEventArgs e){
+            if(Width<3||Height<3)return;
+            var g=e.Graphics;float scale=g.DpiX/96f;
+            var fill=Enabled&&over?(down?ControlPaint.Dark(BackColor):ControlPaint.Light(BackColor,.16f)):BackColor;
+            var background=Parent==null?Ink:Parent.BackColor;
+            // Supersample the silhouette only. Text is drawn at the monitor's native resolution.
+            using(var bitmap=new Bitmap(Width*3,Height*3))
+            using(var edge=Graphics.FromImage(bitmap)){
+                edge.Clear(background);edge.ScaleTransform(3,3);edge.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var path=Rounded(new RectangleF(.75f,.75f,Width-1.5f,Height-1.5f),11*scale))
+                using(var brush=new SolidBrush(fill))
+                using(var pen=new Pen(Focused&&ShowFocusCues?Mint:FlatAppearance.BorderColor,scale)){
+                    edge.FillPath(brush,path);edge.DrawPath(pen,path);
+                }
+                g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+                g.DrawImage(bitmap,ClientRectangle,0,0,bitmap.Width,bitmap.Height,GraphicsUnit.Pixel);
+            }
+            var rect=Rectangle.Inflate(ClientRectangle,-(int)(9*scale),0);
+            var align=TextAlign==ContentAlignment.MiddleLeft?TextFormatFlags.Left:TextFormatFlags.HorizontalCenter;
+            TextRenderer.DrawText(g,Text,Font,rect,Enabled?ForeColor:Color.FromArgb(150,150,172),align|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+        }
+    }
+    sealed class StableList : ListView {
+        public StableList(){DoubleBuffered=true;}
+        protected override void OnSizeChanged(EventArgs e){
+            base.OnSizeChanged(e);if(Width<2||Height<2)return;
+            using(var p=Rounded(new RectangleF(-1,-1,Width+2,Height+2),10)){
+                var old=Region;Region=new Region(p);if(old!=null)old.Dispose();
+            }
+        }
+        protected override void WndProc(ref Message m){
+            base.WndProc(ref m);
+            if(m.Msg!=15||!IsHandleCreated||Width<24||Height<24)return;
+            using(var g=Graphics.FromHwnd(Handle))
+            using(var mask=new GraphicsPath(FillMode.Alternate))
+            using(var line=Rounded(new RectangleF(0,0,Width,Height),11*g.DpiX/96f))
+            using(var brush=new SolidBrush(Parent==null?Ink:Parent.BackColor)){
+                mask.AddRectangle(ClientRectangle);mask.AddPath(line,false);
+                g.SmoothingMode=SmoothingMode.AntiAlias;g.FillPath(brush,mask);
+            }
+        }
+    }
+    static ListView Table(params string[] cols){var v=new StableList{Dock=DockStyle.Fill,View=View.Details,FullRowSelect=true,MultiSelect=false,HideSelection=false,BackColor=Surface,ForeColor=Color.WhiteSmoke,BorderStyle=BorderStyle.None};foreach(var c in cols){var a=c.Split('|');v.Columns.Add(a[0],int.Parse(a[1]));} return v;}
+    static ListViewItem Row(ListView v,params string[] cells){var r=new ListViewItem(cells);v.Items.Add(r);return r;}
+    static string SizeOf(long bytes){return bytes>=1073741824?(bytes/1073741824.0).ToString("0.0")+" GB":bytes>=1048576?(bytes/1048576.0).ToString("0.0")+" MB":bytes>=1024?(bytes/1024.0).ToString("0.0")+" KB":bytes+" B";}
+    static void Query(string scope,string query,Action<ManagementObject> read){
+        using(var search=new ManagementObjectSearcher(scope,query))using(var result=search.Get()){foreach(ManagementObject o in result)using(o){read(o);}}
+    }
+    static string Quote(string p){return "\""+p+"\"";}
+    void RunTest(){
+        clock.Stop();Application.DoEvents();
+        if(procs.Items.Count==0||procs.Groups.Count!=4)throw new Exception("Program groups failed");
+        for(int i=0;i<groups.Length;i++)if(!procs.Groups[i].Header.StartsWith(groups[i]))throw new Exception("Group order failed");
+        if(CanClose(new Entry{Group=Essential,Session=1,Start=1}))throw new Exception("Essential-process protection failed");
+        var self=processItems[Process.GetCurrentProcess().Id];self.Selected=true;
+        var frozen=self.Tag;Tick();Tick();ShowPage(0);if(!Object.ReferenceEquals(self.Tag,frozen))throw new Exception("Programs refreshed while open");ShowPage(3);ShowPage(0);if(Object.ReferenceEquals(self.Tag,frozen))throw new Exception("Snapshot did not refresh on return");
+        if(!Object.ReferenceEquals(self,processItems[Process.GetCurrentProcess().Id])||!self.Selected)throw new Exception("Process refresh replaced selected row");
+        ShowPage(1);var watch=Stopwatch.StartNew();
+        while(detecting&&watch.ElapsedMilliseconds<15000){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+        if(inventory.Items.Count<3||inventory.Height<70||!inventory.Visible)throw new Exception("Hardware inventory failed");
+        foreach(int index in new[]{0,1,2,3,4,5,6,7}){ShowPage(index);Application.DoEvents();if(!pages[index].Visible)throw new Exception("Navigation failed");}
+        string dest=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        Navigate(left,dest);
+        var timeout=Stopwatch.StartNew();
+        while(left.Folder!=dest&&timeout.ElapsedMilliseconds<8000){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+        if(left.Folder!=dest)throw new Exception("File navigation failed");
+        left.Filter.Text="PulsePanel.exe";
+        if(left.List.Items.Count!=1||left.List.Items[0].Group.Header!="Applications")throw new Exception("File sections or filter failed: "+left.List.Items.Count+" matches, "+left.Summary.Text+" in "+left.Folder);
+        var row=left.List.Items[0];row.Selected=true;Tick();Tick();
+        if(!Object.ReferenceEquals(left.List.Items[0],row)||!row.Selected)throw new Exception("File refresh lost selection");
+        left.Filter.Text="no-match-pulse-panel-test";
+        if(left.List.Items.Count!=0||left.Summary.Text!="No matching files")throw new Exception("Empty filter failed");
+        left.Filter.Text="";
+        foreach(int index in new[]{0,2,3}){
+            ShowPage(index);var bar=pages[index].Controls.OfType<FlowLayoutPanel>().Single();
+            var content=pages[index].Controls.Cast<Control>().Single(c=>c!=bar);
+            if(content.Top<bar.Bottom)throw new Exception("Toolbar overlaps content");
+        }
+                ShowPage(4);if(!record.Enabled||play.Enabled||!startClicks.Enabled)throw new Exception("Macro controls failed");
+        CaptureStep(1,65,0,0,0);CaptureStep(1,65,0,0,2);RenderInput("Test");if(!play.Enabled)throw new Exception("Playback state failed");steps.Clear();
+        ShowPage(5);if(sourceKey.Items.Count<50||sourceKey.Items.Contains(Keys.F8))throw new Exception("Key choices failed");
+        if(Marshal.SizeOf(typeof(Input))!=40)throw new Exception("Input layout failed");
+        var metrics=Metrics();if(!metrics.Any(r=>r[0]=="CPU usage")||!metrics.Any(r=>r[0]=="Physical memory"))throw new Exception("Monitoring failed");
+
+    }
+}
+
+// ===== Programs.cs =====
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+partial class PanelApp {
+    ListView procs; ContextMenuStrip menu=new ContextMenuStrip(); bool scanning;
+    const int Usable=0, Dangerous=1, Nonessential=2, Essential=3;
+    readonly string[] groups={"Usable apps","Suspicious or dangerous programs","Nonessential Windows programs","Essential Windows processes"};
+    static readonly HashSet<string> core=new HashSet<string>("idle system registry secure system smss csrss wininit winlogon services lsass svchost fontdrvhost dwm memory compression".Split(' '),StringComparer.OrdinalIgnoreCase);
+    HashSet<string> threats=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    class Entry {public string Name,Path,Reason,Cpu; public long Start,Ram,Private; public int Id,Session,Threads,Group;}
+    class Sample {public long Start; public double Cpu,Time;}
+    Dictionary<int,Sample> previous=new Dictionary<int,Sample>();
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool IsProcessCritical(IntPtr handle,out bool critical);
+    void Programs(){
+        var page=pages[0];procs=Table("Program|205","PID|72","CPU|80","Memory|110","Classification detail|470");page.Controls.Add(procs);
+        foreach(var g in groups)procs.Groups.Add(new ListViewGroup(g));
+        var bar=Bar(page,54);Btn(bar,"Scan open programs",()=>Scan("Running"));Btn(bar,"Quick scan",()=>Scan("QuickScan"));Btn(bar,"Full computer scan",()=>Scan("FullScan"));
+        InitWipe(bar);
+        menu.Items.Add("Resource details",null,(s,e)=>Act(0));menu.Items.Add("Close window",null,(s,e)=>Act(1));menu.Items.Add("End process…",null,(s,e)=>Act(2));
+        var wipeItem=menu.Items.Add("Add to wipe list",null,(s,e)=>ToggleWipe());
+        procs.MouseDown+=(s,e)=>{if(e.Button==MouseButtons.Right){var r=procs.GetItemAt(e.X,e.Y); if(r==null||r.Tag==null)return;r.Selected=true;var entry=(Entry)r.Tag;wipeItem.Enabled=Eligible(entry);wipeItem.Text=wipePaths.Contains(entry.Path)?"Remove from wipe list":"Add to wipe list";menu.Items[1].Enabled=menu.Items[2].Enabled=CanClose((Entry)r.Tag); menu.Show(procs,e.Location);}};
+        procs.DoubleClick+=(s,e)=>Act(0);
+    }
+    bool CanClose(Entry r){return r.Group!=Essential && r.Session>0 && r.Start!=0 && r.Id!=Process.GetCurrentProcess().Id;}
+    void Act(int kind){
+        if(procs.SelectedItems.Count==0)return;var r=procs.SelectedItems[0].Tag as Entry;if(r==null)return;
+        if(kind==0){MessageBox.Show(r.Name+"   ·   PID "+r.Id+"\n\nCPU (share of whole PC)   "+r.Cpu+"\nWorking memory   "+SizeOf(r.Ram)+"\nPrivate memory   "+SizeOf(r.Private)+"\nThreads   "+r.Threads+"\n\n"+r.Path+"\n"+r.Reason,"Resource details");return;}
+        try{if(!CanClose(r))return;using(var p=Process.GetProcessById(r.Id)){bool critical;
+            if(!IsProcessCritical(p.Handle,out critical)||critical||p.StartTime.ToUniversalTime().Ticks!=r.Start)throw new Exception("Windows could not verify that this process can be closed.");
+            if(kind==1){Note(p.CloseMainWindow()?"Close request sent.":"This process has no responsive main window.");return;}
+            if(MessageBox.Show("End "+r.Name+" (PID "+r.Id+")? Unsaved work may be lost.","End process",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)p.Kill();
+        }}catch(Exception ex){Note(ex.Message);}
+    }
+    void RefreshProcesses(){
+        var rows=new List<Entry>();var next=new Dictionary<int,Sample>();double now=Stopwatch.GetTimestamp()/(double)Stopwatch.Frequency;
+        string win=Environment.GetFolderPath(Environment.SpecialFolder.Windows)+@"\";string temp=Path.GetTempPath().TrimEnd('\\')+@"\";
+        foreach(var p in Process.GetProcesses())using(p){try{
+            var r=new Entry{Id=p.Id,Name=p.ProcessName,Path="",Cpu="—",Session=-1};
+            try{r.Path=p.MainModule.FileName;}catch{} try{r.Session=p.SessionId;r.Ram=p.WorkingSet64;r.Private=p.PrivateMemorySize64;r.Threads=p.Threads.Count;}catch{}
+            try{r.Start=p.StartTime.ToUniversalTime().Ticks;double cpu=p.TotalProcessorTime.TotalSeconds;Sample last;
+                if(previous.TryGetValue(r.Id,out last)&&last.Start==r.Start&&now>last.Time)r.Cpu=Math.Min(100,Math.Max(0,(cpu-last.Cpu)*100/((now-last.Time)*Environment.ProcessorCount))).ToString("0.0")+"%";
+                next[r.Id]=new Sample{Start=r.Start,Cpu=cpu,Time=now};}catch{}
+            bool windows=r.Path.StartsWith(win,StringComparison.OrdinalIgnoreCase), essential=core.Contains(r.Name)||r.Id<=4||r.Name=="Memory Compression"||r.Name=="Secure System";
+            if(threats.Contains(r.Path)){r.Group=Dangerous;r.Reason="Active Defender detection";}
+            else if(r.Path.StartsWith(temp,StringComparison.OrdinalIgnoreCase)){r.Group=Dangerous;r.Reason="Review: running from Temp (can be legitimate)";}
+            else if(essential&&(windows||r.Path=="")){r.Group=Essential;r.Reason="Core Windows process";}
+            else if(windows){r.Group=Nonessential;r.Reason="Windows directory · check dependencies before closing";}
+            else {r.Group=Usable;r.Reason=r.Path==""?"Path unavailable · classification uncertain":"Application or background process";}
+            rows.Add(r);
+        }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}}
+        previous=next;
+        var live=new HashSet<int>(rows.Select(r=>r.Id));
+        foreach(var pid in processItems.Keys.Where(id=>!live.Contains(id)).ToArray()){
+            processItems[pid].Remove();processItems.Remove(pid);
+        }
+        int[] counts=new int[4];
+        foreach(var r in rows.OrderBy(entry=>entry.Name,StringComparer.OrdinalIgnoreCase)){
+            counts[r.Group]++;
+            ListViewItem item;
+            if(processItems.TryGetValue(r.Id,out item)&&((Entry)item.Tag).Start!=r.Start){
+                item.Remove();processItems.Remove(r.Id);item=null;
+            }
+            var cells=new[]{r.Name,r.Id.ToString(),r.Cpu,SizeOf(r.Ram),r.Reason};
+            if(item==null){
+                item=new ListViewItem(cells,procs.Groups[r.Group]);item.Tag=r;
+                procs.Items.Add(item);processItems[r.Id]=item;
+            }else{
+                for(int i=0;i<cells.Length;i++)if(item.SubItems[i].Text!=cells[i])item.SubItems[i].Text=cells[i];
+                if(item.Group!=procs.Groups[r.Group])item.Group=procs.Groups[r.Group];
+                item.Tag=r;
+            }
+        }
+        for(int g=0;g<4;g++){
+            var group=procs.Groups[g];
+            string header=groups[g]+"   ("+counts[g]+")";
+            if(group.Header!=header)group.Header=header;
+            if(counts[g]==0&&emptyGroups[g]==null){
+                emptyGroups[g]=new ListViewItem("None listed",group);procs.Items.Add(emptyGroups[g]);
+            }else if(counts[g]>0&&emptyGroups[g]!=null){emptyGroups[g].Remove();emptyGroups[g]=null;}
+        }
+    }
+    readonly Dictionary<int,ListViewItem> processItems=new Dictionary<int,ListViewItem>();
+    readonly ListViewItem[] emptyGroups=new ListViewItem[4];
+    async void LoadThreats(){
+        try{var result=await Task.Run(()=>{var files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Query(@"root\Microsoft\Windows\Defender","SELECT * FROM MSFT_MpThreat",o=>{if(Convert.ToBoolean(o["IsActive"]))foreach(string res in (o["Resources"] as string[]??new string[0])){if(res.StartsWith("file:_",StringComparison.OrdinalIgnoreCase))files.Add(res.Substring(6));}});
+            return files;}); threats=result;if(active==0&&!scanning)Note("Defender reports "+result.Count+" active file path(s).");}
+        catch{if(active==0&&!scanning)Note("Defender detection status unavailable. Location-based review is still active.");}
+    }
+    async void Scan(string mode){
+        if(scanning){Note("A Defender scan is already in progress.");return;}scanning=true;
+        string label=mode=="Running"?"Open-program scan":mode=="FullScan"?"Full computer scan":"Quick scan";Note(label+" in progress…");
+        string command=mode=="Running"
+            ? "$ErrorActionPreference='Stop'; $paths=@(Get-Process | ForEach-Object {try {$_.MainModule.FileName} catch {}} | Where-Object {$_ -and [IO.File]::Exists($_)} | Sort-Object -Unique); if (!$paths.Count){exit 1}; $failed=0; foreach ($f in $paths){try {Start-MpScan -ScanType CustomScan -ScanPath $f -ErrorAction Stop} catch {$failed++}}; if ($failed){exit 1}; exit 0"
+            : "try {Start-MpScan -ScanType "+mode+" -ErrorAction Stop; exit 0} catch {exit 1}";
+        try{var si=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -NonInteractive -EncodedCommand "+Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(command))){UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden};
+            using(var p=Process.Start(si)){await Task.Run(()=>p.WaitForExit());if(p.ExitCode!=0)throw new Exception("Microsoft Defender could not complete the scan. Check Windows Security for its status.");}
+            MessageBox.Show(label+" completed."+(mode=="Running"?" Defender scanned the accessible executable files from the starting snapshot.":"")+" Review Protection history in Windows Security for detections and actions.", "Microsoft Defender");LoadThreats();
+        }catch(Exception ex){MessageBox.Show(ex.Message,label);}finally{scanning=false;Note("Scan finished or stopped.");}
+    }
+}
+
+
+// ===== Hardware.cs =====
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using Microsoft.Win32;
+using System.Runtime.InteropServices;
+
+partial class PanelApp {
+    ListView inventory; bool detecting;
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct DisplayAdapter {
+        public int Size;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)] public string Description;public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)] public string DeviceId;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)] public string Key;
+    }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern bool EnumDisplayDevices(string parent,uint index,ref DisplayAdapter device,uint flags);
+    async void DetectHardware(){
+        if(detecting)return;detecting=true;
+        try{
+            var rows=await Task.Run(()=>{
+                var found=new List<string[]>();
+                var processor=Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0","ProcessorNameString",null) as string;
+                found.Add(new[]{"Processor",String.IsNullOrWhiteSpace(processor)?Environment.ProcessorCount+" logical processors":processor.Trim()});
+                foreach(var source in new[]{new[]{"Graphics","Win32_VideoController","Name"},new[]{"Motherboard","Win32_BaseBoard","Product"}}){
+                    int before=found.Count;
+                    try{Query(@"root\cimv2","SELECT "+source[2]+" FROM "+source[1],o=>{
+                        string value=Convert.ToString(o[source[2]]);if(!String.IsNullOrWhiteSpace(value))found.Add(new[]{source[0],value.Trim()});});}catch(System.Management.ManagementException){}catch(UnauthorizedAccessException){}catch(COMException){}
+                    if(found.Count==before && source[0]=="Motherboard"){
+                        var board=Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS","BaseBoardProduct",null) as string;
+                        if(!String.IsNullOrWhiteSpace(board))found.Add(new[]{source[0],board});
+                    }
+                    if(found.Count==before && source[0]=="Graphics"){
+                        var names=new HashSet<string>();
+                        for(uint i=0;i<32;i++){
+                            var dev=new DisplayAdapter();dev.Size=Marshal.SizeOf(typeof(DisplayAdapter));
+                            if(!EnumDisplayDevices(null,i,ref dev,0))break;
+                            if((dev.Flags&1)!=0&&names.Add(dev.Description))found.Add(new[]{source[0],dev.Description});
+                        }
+                    }
+                    if(found.Count==before)found.Add(new[]{source[0],"Windows did not report a model"});
+                }
+                var mem=new Memory();if(GlobalMemoryStatusEx(mem))found.Add(new[]{"Memory",SizeOf((long)mem.total)+" usable RAM"});
+                return found;
+            });
+            if(!IsDisposed){inventory.BeginUpdate();try{inventory.Items.Clear();foreach(var r in rows)Row(inventory,r);}finally{inventory.EndUpdate();}}
+        }catch(Exception e){if(!IsDisposed)Note("Hardware detection: "+e.Message);}finally{detecting=false;}
+    }
+    void Hardware(){
+        var page=pages[1];var scroll=new Panel{Dock=DockStyle.Fill,AutoScroll=true};page.Controls.Add(scroll);
+        var layout=new TableLayoutPanel{Dock=DockStyle.Top,AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,ColumnCount=1};
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));scroll.Controls.Add(layout);
+        Action<Control,int> add=(c,h)=>{int i=layout.RowCount++;layout.RowStyles.Add(new RowStyle(SizeType.Absolute,h));c.Dock=DockStyle.Fill;layout.Controls.Add(c,0,i);};
+        Action<string> head=title=>add(new Label{Text=title,TextAlign=ContentAlignment.MiddleLeft,ForeColor=Mint,Font=new Font("Segoe UI",15,FontStyle.Bold)},40);
+        head("Detected hardware");inventory=Table("Component|158","Device reported by Windows|560");add(inventory,136);Row(inventory,"Detecting devices","Reading Windows hardware inventory...");
+        head("GPU cooling");coolingState=LabelText("Checking the display driver...",Blue);add(coolingState,30);
+        var fanBar=new FlowLayoutPanel();add(fanBar,49);
+        gpuChoice=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=240,Enabled=false};fanBar.Controls.Add(gpuChoice);
+        boost=Btn(fanBar,"Boost  100%",BoostCooling);boost.Enabled=false;
+        automatic=Btn(fanBar,"Restore automatic",()=>{if(releaseBoost!=null)releaseBoost.Set();});automatic.Enabled=false;
+        head("Device lighting");lightingState=LabelText("Discovering Windows lighting devices...",Blue);add(lightingState,34);
+        palette=new FlowLayoutPanel{Enabled=false};add(palette,52);
+        foreach(var choice in new[]{Color.Cyan,Color.DeepPink,Color.BlueViolet,Color.SpringGreen,Color.Orange}){
+            var swatch=Btn(palette," ",()=>SetLighting(choice));swatch.AutoSize=false;swatch.Width=46;swatch.Height=31;swatch.BackColor=choice;swatch.AccessibleName=choice.Name;
+        }
+        Btn(palette,"Custom color",()=>{using(var d=new ColorDialog{Color=lightColor,FullOpen=true})if(d.ShowDialog()==DialogResult.OK)SetLighting(d.Color);});
+    }
+    ListView monitor; bool sampling; ulong oldIdle,oldKernel,oldUser;
+    [DllImport("kernel32.dll")]static extern bool GetSystemTimes(out ulong idle,out ulong kernel,out ulong user);
+    [StructLayout(LayoutKind.Sequential)]class Memory {public uint length=(uint)Marshal.SizeOf(typeof(Memory)),load;public ulong total,available,page,availPage,virt,availVirt,extended;}
+    [DllImport("kernel32.dll")]static extern bool GlobalMemoryStatusEx([In,Out]Memory m);
+    void MonitorPage(){MakeMonitor();}
+    List<string[]> Metrics(){
+        var rows=new List<string[]>();Action<string,string,string> add=(a,b,c)=>rows.Add(new[]{a,b,c});
+        ulong idle,k,u;if(GetSystemTimes(out idle,out k,out u)){ulong total=k+u-oldKernel-oldUser;add("CPU usage",oldKernel==0||total==0?"Sampling…":(100*(1-(idle-oldIdle)/(double)total)).ToString("0.0")+"%","All logical processors");oldIdle=idle;oldKernel=k;oldUser=u;}
+        var m=new Memory();if(GlobalMemoryStatusEx(m))add("Physical memory",m.load+"%",SizeOf((long)(m.total-m.available))+" used of "+SizeOf((long)m.total));
+        foreach(var disk in DriveInfo.GetDrives())try{if(disk.DriveType==DriveType.Fixed&&disk.IsReady)rows.Add(new[]{"Storage  "+disk.Name,SizeOf(disk.TotalFreeSpace)+" free",SizeOf(disk.TotalSize-disk.TotalFreeSpace)+" used of "+SizeOf(disk.TotalSize),(100.0*(disk.TotalSize-disk.TotalFreeSpace)/Math.Max(1,disk.TotalSize)).ToString("0.0")+"%"});}catch(IOException){}
+        var engines=new Dictionary<string,double>();try{Query(@"root\cimv2","SELECT Name,UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine",o=>{string n=o["Name"] as string??"";int pos=n.IndexOf("luid_");if(pos<0)return;string engine=n.Substring(pos);double v;engines.TryGetValue(engine,out v);engines[engine]=v+Convert.ToDouble(o["UtilizationPercentage"]);});}catch{}
+        add("GPU usage",engines.Count==0?"Unavailable":Math.Min(100,engines.Values.Max()).ToString("0")+"%","Busiest reported GPU engine");
+        int sensors=0;try{Query(@"root\LibreHardwareMonitor","SELECT Name,Identifier,SensorType,Value FROM Sensor",o=>{var type=Convert.ToString(o["SensorType"]);if((type=="Temperature"||type=="Fan"||type=="Control")&&o["Value"]!=null){add(Convert.ToString(o["Name"]),Convert.ToDouble(o["Value"]).ToString("0.#")+(type=="Temperature"?" °C":type=="Fan"?" RPM":"%"),Convert.ToString(o["Identifier"]));sensors++;}});}catch{}
+        if(sensors==0)add("Temperatures / fans","Unavailable","Run Libre Hardware Monitor with WMI sensor access.");
+        return rows;
+    }
+    async void RefreshMonitor(){if(sampling)return;sampling=true;try{var rows=await Task.Run(()=>Metrics());if(IsDisposed)return;monitor.BeginUpdate();monitor.Items.Clear();foreach(var r in rows)Row(monitor,r.Take(3).ToArray());monitor.EndUpdate();SampleCharts(rows);}catch(Exception ex){Note(ex.Message);}finally{sampling=false;}}
+}
+
+
+// ===== Files.cs =====
+using System;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using System.Drawing;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using System.Security.Cryptography;
+using System.Collections.Generic;
+
+partial class PanelApp {
+    class BrowserPane {
+        public Label Summary; public ComboBox Places; public ListView List;public ComboBox Address;public TextBox Filter;public string Folder;public List<FileSystemInfo> Items=new List<FileSystemInfo>();public int Sort,Request;public bool Reverse;
+    }
+    BrowserPane left,right,focused;
+    void FilesPage(){
+        var page=pages[3];var split=new SplitContainer{Dock=DockStyle.Fill,BackColor=Ink,SplitterWidth=8,Size=new Size(950,480),SplitterDistance=475};page.Controls.Add(split);
+        left=Pane(split.Panel1);right=Pane(split.Panel2);focused=left;
+        var bar=Bar(page,50);Btn(bar,"Copy to other pane",()=>CopyAcross());Btn(bar,"Copy path",()=>{var f=Selected(focused);Clipboard.SetText(f.FullName);Note("Path copied.");});
+        Btn(bar,"SHA-256",()=>HashFile());Btn(bar,"Open folder in Explorer",()=>Process.Start("explorer.exe",Quote(focused.Folder)));
+        string initial=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);Shown+=(s,e)=>{Navigate(left,initial);Navigate(right,Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));};
+    }
+    BrowserPane Pane(Control parent){
+        var p=new BrowserPane();
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Margin=Padding.Empty};
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        foreach(int h in new[]{38,38,36,26})layout.RowStyles.Add(new RowStyle(SizeType.Absolute,h));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));parent.Controls.Add(layout);
+        var places=new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false};
+        places.Controls.Add(LabelText(left==null?"Left pane":"Right pane",Mint));
+        p.Places=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=160};
+        var home=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var roots=new Dictionary<string,string>{{"Home",home},{"Desktop",Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)},{"Documents",Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)},{"Downloads",Path.Combine(home,"Downloads")},{"Pictures",Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)}};
+        foreach(var d in DriveInfo.GetDrives())roots[d.Name]=d.Name;
+        p.Places.Items.Add("Jump to folder...");p.Places.Items.AddRange(roots.Keys.Cast<object>().ToArray());p.Places.SelectedIndex=0;
+        p.Places.SelectionChangeCommitted+=(s,e)=>{var name=p.Places.SelectedItem as string;if(roots.ContainsKey(name))Navigate(p,roots[name]);p.Places.SelectedIndex=0;};
+        places.Controls.Add(p.Places);layout.Controls.Add(places,0,0);
+        var top=new Panel{Dock=DockStyle.Fill};layout.Controls.Add(top,0,1);
+        p.Address=new ComboBox{Dock=DockStyle.Fill,BackColor=Surface,ForeColor=Color.WhiteSmoke};
+        top.Controls.Add(p.Address);foreach(var d in DriveInfo.GetDrives())p.Address.Items.Add(d.Name);
+        var up=Btn(top,"Up",()=>{if(p.Folder!=null){var par=Directory.GetParent(p.Folder);if(par!=null)Navigate(p,par.FullName);}});up.AutoSize=false;up.Width=48;up.Dock=DockStyle.Left;
+        var filterBar=new Panel{Dock=DockStyle.Fill};layout.Controls.Add(filterBar,0,2);
+        p.Filter=new TextBox{Dock=DockStyle.Fill,BackColor=Surface,ForeColor=Color.WhiteSmoke};filterBar.Controls.Add(p.Filter);
+        filterBar.Controls.Add(new Label{Text="Filter",Width=48,Dock=DockStyle.Left,ForeColor=Blue});
+        p.Summary=new Label{Dock=DockStyle.Fill,ForeColor=Blue,Text="Loading folder..."};layout.Controls.Add(p.Summary,0,3);
+        p.List=Table("Name|196","Size|82","Modified|140");layout.Controls.Add(p.List,0,4);
+        foreach(string title in FileSections)p.List.Groups.Add(new ListViewGroup(title));
+        p.Filter.TextChanged+=(s,e)=>DrawFiles(p);
+        parent.Enter+=(s,e)=>focused=p;
+        p.Address.KeyDown+=(s,e)=>{if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;Navigate(p,p.Address.Text);}};p.Address.SelectionChangeCommitted+=(s,e)=>Navigate(p,(string)p.Address.SelectedItem);
+        p.List.Enter+=(s,e)=>focused=p;p.Address.Enter+=(s,e)=>focused=p;p.Filter.Enter+=(s,e)=>focused=p;
+        p.List.DoubleClick+=(s,e)=>{try{var f=Selected(p);if(f is DirectoryInfo)Navigate(p,f.FullName);else Process.Start(new ProcessStartInfo(f.FullName){UseShellExecute=true});}catch(Exception ex){Note(ex.Message);}};
+        p.List.ColumnClick+=(s,e)=>{p.Reverse=p.Sort==e.Column&&!p.Reverse;p.Sort=e.Column;DrawFiles(p);};return p;
+    }
+    static FileSystemInfo Selected(BrowserPane p){if(p.List.SelectedItems.Count!=1)throw new Exception("Select a file or folder first.");return (FileSystemInfo)p.List.SelectedItems[0].Tag;}
+    async void Navigate(BrowserPane p,string path){int req=++p.Request;try{string dest=Path.GetFullPath(path);var files=await Task.Run(()=>new DirectoryInfo(dest).GetFileSystemInfos().ToList());if(req!=p.Request||IsDisposed)return;
+        p.Folder=dest;p.Address.Text=dest;p.Items=files;DrawFiles(p);}catch(Exception ex){if(req==p.Request){if(p.Folder==null)p.Summary.Text="Choose a folder to browse.";p.Address.Text=p.Folder??"";Note(ex.Message);}}}
+    static long FileSize(FileSystemInfo f){try{return f is FileInfo?((FileInfo)f).Length:0;}catch{return 0;}}
+    static readonly string[] FileSections={"Folders","Documents","Images","Audio and video","Archives","Applications","Other files"};
+    static int Section(FileSystemInfo f){
+        if(f is DirectoryInfo)return 0;
+        switch(f.Extension.ToLowerInvariant()){
+            case ".pdf":case ".txt":case ".doc":case ".docx":case ".xlsx":case ".xls":case ".csv":case ".ppt":case ".pptx":case ".md":case ".rtf":return 1;
+            case ".jpg":case ".jpeg":case ".png":case ".webp":case ".svg":case ".gif":case ".bmp":case ".heic":return 2;
+            case ".mp3":case ".wav":case ".mp4":case ".mov":case ".mkv":case ".flac":case ".avi":return 3;
+            case ".zip":case ".7z":case ".rar":case ".tar":case ".gz":return 4;
+            case ".exe":case ".msi":case ".msix":return 5;
+            default:return 6;
+        }
+    }    void DrawFiles(BrowserPane p){
+        string needle=p.Filter.Text;var sorted=p.Items.Where(f=>f.Name.IndexOf(needle,StringComparison.OrdinalIgnoreCase)>=0).OrderBy(f=>f is DirectoryInfo?0:1);
+        Func<FileSystemInfo,IComparable> key=f=>p.Sort==1?(IComparable)FileSize(f):p.Sort==2?(IComparable)f.LastWriteTime:f.Name.ToUpperInvariant();
+        var rows=p.Reverse?sorted.ThenByDescending(key):sorted.ThenBy(key); var selected=p.List.SelectedItems.Count==0?null:((FileSystemInfo)p.List.SelectedItems[0].Tag).FullName;p.List.BeginUpdate();try{p.List.Items.Clear();foreach(var f in rows){var r=Row(p.List,f.Name,f is DirectoryInfo?"Folder":SizeOf(FileSize(f)),f.LastWriteTime.ToString("g"));r.Group=p.List.Groups[Section(f)];r.Tag=f;r.Selected=String.Equals(selected,f.FullName,StringComparison.OrdinalIgnoreCase);if(f is DirectoryInfo)r.ForeColor=Mint;}}finally{p.List.EndUpdate();}p.Summary.Text=p.List.Items.Count==0?(needle.Length==0?"Empty folder":"No matching files"):(p.List.Items.Count+" items shown");
+    }
+    async void CopyAcross(){try{var f=Selected(focused) as FileInfo;if(f==null)throw new Exception("Select a single file to copy.");var other=focused==left?right:left;
+        string folder=other.Folder,dest=Path.Combine(folder,f.Name);if(File.Exists(dest))throw new Exception("A file with this name already exists in the destination.");
+        await Task.Run(()=>{string tmp=Path.Combine(folder,".pulse-"+Guid.NewGuid().ToString("N")+".tmp");try{File.Copy(f.FullName,tmp,false);File.Move(tmp,dest);}finally{if(File.Exists(tmp))File.Delete(tmp);}});
+        if(folder==other.Folder)Navigate(other,folder);Note("Copied "+f.Name+" to "+folder);
+    }catch(Exception ex){Note(ex.Message);}}
+    async void HashFile(){try{var f=Selected(focused) as FileInfo;if(f==null)throw new Exception("Select a file to hash.");Note("Computing SHA-256…");string result=await Task.Run(()=>{using(var hash=SHA256.Create())using(var stream=f.OpenRead())return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","");});
+        if(MessageBox.Show(result+"\n\nCopy checksum to clipboard?",f.Name,MessageBoxButtons.YesNo)==DialogResult.Yes)Clipboard.SetText(result);Note("Checksum complete.");
+    }catch(Exception ex){Note(ex.Message);}}
+}
+
+
+// ===== Devices.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Windows.Devices.Enumeration;
+using Windows.Devices.Lights;
+
+partial class PanelApp {
+    readonly Dictionary<string,LampArray> lights=new Dictionary<string,LampArray>();
+    Color lightColor=Color.Cyan;
+    Label lightingState,coolingState;
+    FlowLayoutPanel palette;
+    ComboBox gpuChoice;
+    Button boost,automatic;
+    bool discovering;
+    EventWaitHandle releaseBoost;
+    bool closing;
+    async void DiscoverControls(){
+        if(discovering||closing)return;
+        discovering=true;
+        try{
+            if(releaseBoost==null){
+                var gpus=await Task.Run(()=>GpuFans.List());
+                if(closing)return;
+                gpuChoice.Items.Clear();
+                foreach(var g in gpus)gpuChoice.Items.Add(g);
+                if(gpus.Count>0)gpuChoice.SelectedIndex=0;
+                gpuChoice.Enabled=boost.Enabled=gpus.Count>0;
+                coolingState.Text=gpus.Count==0?"No compatible NVIDIA GPU fan reported by the installed driver.":"Driver-managed cooling. Boost runs at full speed for up to 60 seconds.";
+            }
+            await DiscoverLights();
+        }catch(Exception ex){if(!closing)Note(ex.Message);}
+        finally{discovering=false;}
+    }
+    async Task DiscoverLights(){
+        try{
+            var discovery=DeviceInformation.FindAllAsync(LampArray.GetDeviceSelector());while(discovery.Status==Windows.Foundation.AsyncStatus.Started){await Task.Delay(80);if(closing){discovery.Cancel();return;}}var devices=discovery.GetResults();
+            if(closing)return;
+            var seen=new HashSet<string>();
+            foreach(var d in devices){
+                seen.Add(d.Id);
+                if(lights.ContainsKey(d.Id))continue;
+                try{var opening=LampArray.FromIdAsync(d.Id);while(opening.Status==Windows.Foundation.AsyncStatus.Started){await Task.Delay(80);if(closing){opening.Cancel();return;}}var lamp=opening.GetResults();if(closing)return;
+                    if(lamp!=null){lights[d.Id]=lamp;if(lamp.IsAvailable)lamp.SetColor(ToLampColor(lightColor));}
+                }catch(UnauthorizedAccessException){}catch(COMException){}
+            }
+            foreach(string id in new List<string>(lights.Keys))if(!seen.Contains(id))lights.Remove(id);
+            int ready=0;foreach(var l in lights.Values)if(l.IsAvailable)ready++;
+            palette.Enabled=ready>0;
+            lightingState.Text=ready>0?ready+" lighting device(s) available. Select a color to apply it.":devices.Count==0?"Windows did not report a Dynamic Lighting device.":"Lighting device detected. Check lighting access in Windows Settings.";
+        }catch(Exception ex){if(!closing){palette.Enabled=false;lightingState.Text="Windows lighting unavailable: "+ex.Message;}}
+    }
+    static Windows.UI.Color ToLampColor(Color c){return Windows.UI.Color.FromArgb(255,c.R,c.G,c.B);}
+    void SetLighting(Color c){
+        lightColor=c;int changed=0;foreach(var l in lights.Values){try{if(l.IsAvailable){l.SetColor(ToLampColor(c));changed++;}}catch(COMException){}catch(UnauthorizedAccessException){}}
+        lightingState.Text=changed>0?"Applied "+ColorTranslator.ToHtml(c)+" to "+changed+" device(s).":"Windows did not grant lighting control. Reopen Hardware to detect devices.";
+    }
+    async void BoostCooling(){
+        var gpu=gpuChoice.SelectedItem as GpuFans.Gpu;if(gpu==null||releaseBoost!=null)return;
+        string token=Guid.NewGuid().ToString("N");var stop=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\PulseStop"+token);
+        using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\PulseReady"+token)){
+            releaseBoost=stop;gpuChoice.Enabled=boost.Enabled=false;automatic.Enabled=true;
+            try{
+                string args;using(var owner=Process.GetCurrentProcess())args="--boost "+gpu.Index+" "+owner.Id+" "+owner.StartTime.ToUniversalTime().Ticks+" "+token;
+                bool admin=false;
+                do{
+                    var info=new ProcessStartInfo(Application.ExecutablePath,args){UseShellExecute=true,Verb=admin?"runas":"open",WindowStyle=ProcessWindowStyle.Hidden};
+                    using(var p=Process.Start(info)){
+                        coolingState.Text="Requesting cooling boost...";
+                        while(!p.HasExited){if(!closing&&ready.WaitOne(0))coolingState.Text="Cooling boost active. Automatic control resumes within 60 seconds.";await Task.Delay(250);}
+                        if(p.ExitCode==4&&!admin&&!closing&&!stop.WaitOne(0)){admin=true;continue;}
+                        if(!closing)coolingState.Text=p.ExitCode==0?"Automatic fan control restored.":"Driver declined the request or restoration failed (code "+p.ExitCode+").";
+                        break;
+                    }
+                }while(true);
+            }catch(Exception e){if(!closing)coolingState.Text=e.Message;}
+            finally{releaseBoost=null;stop.Dispose();if(!closing){boost.Enabled=gpuChoice.Enabled=true;automatic.Enabled=false;}}
+        }
+    }
+}
+static class GpuFans {
+    // Resolve only the copy installed by the display driver in the system directory.
+    const DllImportSearchPath SystemOnly=DllImportSearchPath.System32;
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlInit_v2();
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlShutdown();
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceGetCount_v2(out uint count);
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceGetHandleByIndex_v2(uint index,out IntPtr device);
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceGetName(IntPtr device,StringBuilder name,uint size);
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceGetNumFans(IntPtr device,out uint count);
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceSetFanSpeed_v2(IntPtr device,uint fan,uint percent);
+    [DefaultDllImportSearchPaths(SystemOnly),DllImport("nvml.dll")]static extern int nvmlDeviceSetDefaultFanSpeed_v2(IntPtr device,uint fan);
+    public class Gpu {public uint Index;public string Name;public override string ToString(){return Name;}}
+    public static List<Gpu> List(){
+        var list=new List<Gpu>();
+        try{if(nvmlInit_v2()!=0)return list;
+            try{uint count;if(nvmlDeviceGetCount_v2(out count)!=0)return list;
+                for(uint i=0;i<count;i++){IntPtr d;uint fans;var name=new StringBuilder(96);
+                    if(nvmlDeviceGetHandleByIndex_v2(i,out d)==0&&nvmlDeviceGetNumFans(d,out fans)==0&&fans>0){
+                        nvmlDeviceGetName(d,name,96);list.Add(new Gpu{Index=i,Name=(name.Length>0?name.ToString():"GPU "+i)+" ("+fans+" fans)"});
+                    }}
+            }finally{nvmlShutdown();}
+        }catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
+        return list;
+    }
+    public static int Worker(string[] args){
+        uint index;int pid;long ticks;Guid token;
+        if(args.Length!=5||!uint.TryParse(args[1],out index)||!int.TryParse(args[2],out pid)||!long.TryParse(args[3],out ticks)||!Guid.TryParseExact(args[4],"N",out token))return 2;
+        try{using(var owner=Process.GetProcessById(pid))
+            using(var stop=EventWaitHandle.OpenExisting(@"Local\PulseStop"+token.ToString("N"),System.Security.AccessControl.EventWaitHandleRights.Synchronize))
+            using(var ready=EventWaitHandle.OpenExisting(@"Local\PulseReady"+token.ToString("N"),System.Security.AccessControl.EventWaitHandleRights.Modify)){
+                if(owner.StartTime.ToUniversalTime().Ticks!=ticks||stop.WaitOne(0))return 2;
+                if(nvmlInit_v2()!=0)return 3;
+                try{IntPtr dev;uint fans;if(nvmlDeviceGetHandleByIndex_v2(index,out dev)!=0||nvmlDeviceGetNumFans(dev,out fans)!=0||fans==0)return 3;
+                    uint applied=0;int result=0;
+                    try{for(;applied<fans;applied++){result=nvmlDeviceSetFanSpeed_v2(dev,applied,100);if(result!=0)break;}
+                        if(result==0){ready.Set();var time=Stopwatch.StartNew();while(time.ElapsedMilliseconds<60000&&!owner.HasExited&&!stop.WaitOne(250)){}}
+                    }finally{for(uint i=0;i<applied;i++)if(nvmlDeviceSetDefaultFanSpeed_v2(dev,i)!=0)result=102;}
+                    return result;
+                }finally{nvmlShutdown();}
+            }
+        }catch{return 101;}
+    }
+}
+
+
+// ===== Wipe.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    const string wipeKey=@"HKEY_CURRENT_USER\Software\PulsePanel";
+    static readonly StringComparer pathComparer=StringComparer.OrdinalIgnoreCase;
+    readonly HashSet<string> wipePaths=new HashSet<string>(pathComparer);
+    bool forceWipe,wiping;
+    Button runWipeButton,listButton;
+    void InitWipe(Control bar){
+        var saved=Registry.GetValue(wipeKey,"WipeApps",null) as string[];
+        if(saved!=null)foreach(var path in saved)if(!String.IsNullOrWhiteSpace(path))wipePaths.Add(path);
+        forceWipe=Object.Equals(Registry.GetValue(wipeKey,"WipeForce",0),1);
+        listButton=Btn(bar,"Wipe list",ManageWipe);
+        runWipeButton=Btn(bar,"Run wipe",RunWipe);
+        runWipeButton.BackColor=Mint;runWipeButton.ForeColor=Ink;
+        UpdateWipeButtons();
+    }
+    void UpdateWipeButtons(){listButton.Text="Wipe list ("+wipePaths.Count+")";runWipeButton.Enabled=!wiping&&wipePaths.Count>0;}
+    void SetWipeMember(string path,bool add){
+        var updated=new HashSet<string>(wipePaths,pathComparer);
+        if(add)updated.Add(path);else updated.Remove(path);
+        Registry.SetValue(wipeKey,"WipeApps",updated.ToArray(),RegistryValueKind.MultiString);
+        if(add)wipePaths.Add(path);else wipePaths.Remove(path);
+        UpdateWipeButtons();
+    }
+    void ManageWipe(){
+        using(var f=new Form{Text="Wipe list",BackColor=Ink,ForeColor=Color.WhiteSmoke,Font=Font,Size=new Size(720,420),MinimumSize=new Size(600,340),StartPosition=FormStartPosition.CenterParent}){
+            var list=Table("Application|165","Executable path|480");f.Controls.Add(list);
+            Action fill=()=>{list.Items.Clear();foreach(string path in wipePaths.OrderBy(s=>s,pathComparer))Row(list,Path.GetFileName(path),path).Tag=path;};fill();
+            var intro=Bar(f,40);intro.Controls.Add(LabelText("Right-click a program in Programs to add it. Run wipe closes matching instances.",Blue));
+            var footer=new FlowLayoutPanel{Dock=DockStyle.Bottom,Height=86,FlowDirection=FlowDirection.TopDown};f.Controls.Add(footer);footer.SendToBack();
+            var force=new CheckBox{Text="Force-close remaining processes after 4 seconds (may discard unsaved work)",AutoSize=true,Checked=forceWipe};footer.Controls.Add(force);
+            force.CheckedChanged+=(s,e)=>{Registry.SetValue(wipeKey,"WipeForce",force.Checked?1:0,RegistryValueKind.DWord);forceWipe=force.Checked;};
+            var actions=new FlowLayoutPanel{AutoSize=true};footer.Controls.Add(actions);
+            var remove=Btn(actions,"Remove selected",()=>{if(list.SelectedItems.Count==1){SetWipeMember((string)list.SelectedItems[0].Tag,false);fill();}});remove.Enabled=false;
+            list.SelectedIndexChanged+=(s,e)=>remove.Enabled=list.SelectedItems.Count==1;
+            Btn(actions,"Done",()=>f.Close());f.ShowDialog(this);
+        }
+    }
+    bool Eligible(Entry r){return CanClose(r)&&r.Session==Process.GetCurrentProcess().SessionId&&!String.IsNullOrEmpty(r.Path)&&!core.Contains(r.Name);}
+    void ToggleWipe(){if(procs.SelectedItems.Count!=1)return;var r=procs.SelectedItems[0].Tag as Entry;if(r==null||!Eligible(r))return;
+        bool add=!wipePaths.Contains(r.Path);SetWipeMember(r.Path,add);Note(r.Name+(add?" added to":" removed from")+" the wipe list.");}
+    async void RunWipe(){
+        if(wiping||wipePaths.Count==0)return;wiping=true;UpdateWipeButtons();
+        var paths=new HashSet<string>(wipePaths,pathComparer);bool force=forceWipe;Note("Closing listed programs...");
+        try{var result=await Task.Run(()=>CloseListed(paths,force));if(!closing)MessageBox.Show(this,result,"Wipe results",MessageBoxButtons.OK,MessageBoxIcon.Information);}
+        catch(Exception ex){if(!closing)Note(ex.Message);}
+        finally{wiping=false;if(!closing)UpdateWipeButtons();}
+    }
+    static string CloseListed(HashSet<string> paths,bool force){
+        var pending=new List<Process>();var matched=new HashSet<string>(pathComparer);
+        int closed=0,blocked=0,open=0;int session,id;
+        using(var own=Process.GetCurrentProcess()){session=own.SessionId;id=own.Id;}
+        var names=new HashSet<string>(paths.Select(Path.GetFileNameWithoutExtension),pathComparer);
+        try{
+            foreach(var p in Process.GetProcesses()){
+                bool keep=false,selected=false;
+                try{
+                    if(p.Id==id||p.SessionId!=session||!names.Contains(p.ProcessName)||core.Contains(p.ProcessName))continue;
+                    IntPtr handle=p.Handle; // Keep this process identity pinned through close and wait.
+                    string path=p.MainModule.FileName;if(!paths.Contains(path))continue;
+                    selected=true;matched.Add(path);bool critical;
+                    if(!IsProcessCritical(handle,out critical)||critical){blocked++;continue;}
+                    p.CloseMainWindow();pending.Add(p);keep=true;
+                }catch(InvalidOperationException){if(selected)closed++;}
+                catch(System.ComponentModel.Win32Exception){if(selected)blocked++;}
+                finally{if(!keep)p.Dispose();}
+            }
+            var watch=Stopwatch.StartNew();
+            while(watch.ElapsedMilliseconds<4000&&pending.Any(p=>!p.HasExited))Thread.Sleep(100);
+            foreach(var p in pending){
+                try{
+                    if(!p.HasExited&&force){bool critical;if(!IsProcessCritical(p.Handle,out critical)||critical){blocked++;continue;}p.Kill();p.WaitForExit(1000);}
+                    if(p.HasExited)closed++;else open++;
+                }catch(InvalidOperationException){closed++;}catch(System.ComponentModel.Win32Exception){blocked++;}
+            }
+        }finally{foreach(var p in pending)p.Dispose();}
+        return "Closed processes: "+closed+"\nStill open: "+open+"\nProtected or blocked matches: "+blocked+"\nListed apps with no accessible match: "+(paths.Count-matched.Count)
+            +(open>0&&!force?"\n\nCheck for save prompts. For background programs, enable force-close in Wipe list.":"");
+    }
+}
+
+
+// ===== InputTools.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    enum Mode {Idle, Record, Play, Click}
+    Mode inputMode;
+    bool armed, hotkey, mapping;
+    IntPtr target, keyboardHook, mouseHook;
+    delegate IntPtr Hook(int code,IntPtr message,IntPtr data);
+    Hook keyboardCallback,mouseCallback;
+    readonly Stopwatch inputWatch=new Stopwatch();
+    readonly Timer inputTimer=new Timer{Interval=15};
+    readonly Dictionary<int,int> binds=new Dictionary<int,int>(),heldBinds=new Dictionary<int,int>();
+    readonly HashSet<int> heldKeys=new HashSet<int>(),heldButtons=new HashSet<int>();
+    readonly List<Step> steps=new List<Step>();
+    struct Step{public int At,Kind,Value,X,Y,Flags;}
+    int index,clicks,mouseInterval,lastMove;
+    Button play,record,startClicks,enableBinds;
+    Label inputState,bindState; ListView bindTable;
+    NumericUpDown interval,count;
+    ComboBox clickButton,sourceKey,destKey;
+    [DllImport("user32")]static extern bool RegisterHotKey(IntPtr w,int id,uint mods,uint key);
+    [DllImport("user32")]static extern bool UnregisterHotKey(IntPtr w,int id);
+    [DllImport("user32",SetLastError=true)]static extern IntPtr SetWindowsHookEx(int kind,Hook callback,IntPtr module,uint thread);
+    [DllImport("kernel32",CharSet=CharSet.Unicode)]static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32")]static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32")]static extern IntPtr CallNextHookEx(IntPtr hook,int code,IntPtr message,IntPtr data);
+    [DllImport("user32")]static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")]static extern bool ClientToScreen(IntPtr window,ref Point pt);
+    [DllImport("user32")]static extern bool SetCursorPos(int x,int y);
+    [StructLayout(LayoutKind.Sequential)]struct MouseInput{public int X,Y,Data,Flags,Time;public UIntPtr Extra;}
+    [StructLayout(LayoutKind.Sequential)]struct KeyInput{public ushort Key,Scan;public int Flags,Time;public UIntPtr Extra;}
+    [StructLayout(LayoutKind.Explicit)]struct Payload{[FieldOffset(0)]public KeyInput Key;[FieldOffset(0)]public MouseInput Mouse;}
+    [StructLayout(LayoutKind.Sequential)]struct Input{public uint Type;public Payload Data;}
+    [DllImport("user32")]static extern uint SendInput(uint n,Input[] events,int size);
+    static bool Emit(Input i){return SendInput(1,new[]{i},Marshal.SizeOf(typeof(Input)))==1;}
+    static bool KeyEvent(int key,bool up,bool extended){return Emit(new Input{Type=1,Data=new Payload{Key=new KeyInput{Key=(ushort)key,Flags=(up?2:0)|(extended?1:0)}}});}
+    static bool MouseEvent(int flags,int data){return Emit(new Input{Data=new Payload{Mouse=new MouseInput{Flags=flags,Data=data}}});}
+    protected override void WndProc(ref Message m){if(m.Msg==0x312&&m.WParam.ToInt32()==7221){StopAll("Stopped with F8.");return;}base.WndProc(ref m);}
+    [DllImport("user32")]static extern short GetAsyncKeyState(int key);
+    void ReserveStop(){
+        if(!hotkey){hotkey=RegisterHotKey(Handle,7221,0x4000,(uint)Keys.F8);inputTimer.Start();}
+    }
+    void Hooks(){
+        if((mapping||inputMode==Mode.Record&&!armed)&&keyboardHook==IntPtr.Zero){
+            keyboardHook=SetWindowsHookEx(13,keyboardCallback,GetModuleHandle(null),0);
+            if(keyboardHook==IntPtr.Zero)throw new InvalidOperationException("Windows could not enable keyboard input.");
+        }
+        if(inputMode==Mode.Record&&!armed&&mouseHook==IntPtr.Zero){
+            mouseHook=SetWindowsHookEx(14,mouseCallback,GetModuleHandle(null),0);
+            if(mouseHook==IntPtr.Zero)throw new InvalidOperationException("Windows could not enable mouse recording.");
+        }
+    }
+    IntPtr OnKey(int code,IntPtr msg,IntPtr data){
+        if(code>=0){
+            int key=Marshal.ReadInt32(data),flags=Marshal.ReadInt32(data,8);bool up=(flags&128)!=0;
+            if(key!=(int)Keys.F8&&(flags&16)==0){
+                if(inputMode==Mode.Record&&!armed&&target==GetForegroundWindow())CaptureStep(1,key,0,0,(up?2:0)|(flags&1));
+                int mapped;
+                if(mapping&&(heldBinds.TryGetValue(key,out mapped)||binds.TryGetValue(key,out mapped))){
+                    if(!up||heldBinds.ContainsKey(key)){
+                        if(KeyEvent(mapped,up,IsExtended(mapped))){if(up)heldBinds.Remove(key);else heldBinds[key]=mapped;return new IntPtr(1);}
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero,code,msg,data);
+    }
+    static bool IsExtended(int key){return key>=33&&key<=40||key==45||key==46;}
+    IntPtr OnMouse(int code,IntPtr msg,IntPtr data){
+        if(code>=0&&!armed&&inputMode==Mode.Record&&target==GetForegroundWindow()&&(Marshal.ReadInt32(data,12)&1)==0){
+            int kind=msg.ToInt32(),flags=kind==0x200?0:kind==0x201?2:kind==0x202?4:kind==0x204?8:kind==0x205?16:kind==0x207?32:kind==0x208?64:kind==0x20a?2048:-1;
+            int at=(int)inputWatch.ElapsedMilliseconds;
+            if(flags>=0&&(flags!=0||at-lastMove>=16)){Point origin=Point.Empty;if(ClientToScreen(target,ref origin)){
+                CaptureStep(2,(short)(Marshal.ReadInt32(data,8)>>16),Marshal.ReadInt32(data)-origin.X,Marshal.ReadInt32(data,4)-origin.Y,flags);lastMove=at;}}
+        }
+        return CallNextHookEx(IntPtr.Zero,code,msg,data);
+    }
+    void CaptureStep(int kind,int value,int x,int y,int flags){if(steps.Count<30000)steps.Add(new Step{At=(int)inputWatch.ElapsedMilliseconds,Kind=kind,Value=value,X=x,Y=y,Flags=flags});}
+    void BeginInput(Mode mode){
+        if(inputMode!=Mode.Idle||mapping)return;
+        ReserveStop();inputMode=mode;armed=true;index=clicks=0;inputWatch.Restart();RenderInput("Switch to your target window within 3 seconds. F8 stops.");inputTimer.Start();
+    }
+    void InputTick(){
+        try{
+            if((GetAsyncKeyState((int)Keys.F8) & 0x8000)!=0){StopAll("Stopped with F8.");return;}
+            if(inputMode==Mode.Idle)return;
+            if(armed){
+                if(inputWatch.ElapsedMilliseconds<3000)return;
+                target=GetForegroundWindow();if(target==IntPtr.Zero||target==Handle){StopAll("Choose another window during the countdown.");return;}
+                armed=false;inputWatch.Restart();if(inputMode==Mode.Record){Hooks();steps.Clear();lastMove=-20;}mouseInterval=(int)interval.Value;
+                RenderInput(inputMode==Mode.Record?"Recording the selected window. F8 stops.":inputMode==Mode.Play?"Playing macro. F8 stops.":"Clicking at the pointer. F8 stops.");
+            }
+            if(target!=GetForegroundWindow()){StopAll("Stopped when the target window lost focus.");return;}
+            long now=inputWatch.ElapsedMilliseconds;
+            if(inputMode==Mode.Record){if(steps.Count>=30000||now>=600000)StopAll("Recording limit reached.");return;}
+            if(inputMode==Mode.Play){
+                int budget=64;
+                while(index<steps.Count&&steps[index].At<=now&&budget-->0){if(target!=GetForegroundWindow()||!Replay(steps[index++])){StopAll("Playback stopped. The window changed or Windows blocked input.");return;}}
+                if(index==steps.Count)StopAll("Playback complete.");
+            }else if(inputMode==Mode.Click&&now>=index){
+                int down=clickButton.SelectedIndex==1?8:clickButton.SelectedIndex==2?32:2;
+                if(!MouseEvent(down,0)){StopAll("Windows blocked the click.");return;}
+                heldButtons.Add(down);if(!MouseEvent(down*2,0)){StopAll("Windows blocked the click release.");return;}heldButtons.Remove(down);
+                clicks++;index=(int)now+mouseInterval;if(count.Value>0&&clicks>=count.Value)StopAll(clicks+" clicks complete.");
+            }
+        }catch(Exception ex){StopAll(ex.Message);}
+    }
+    bool Replay(Step s){
+        if(s.Kind==1){bool up=(s.Flags&2)!=0;int id=s.Value|((s.Flags&1)<<9);
+            if(!KeyEvent(s.Value,up,(s.Flags&1)!=0))return false;if(up)heldKeys.Remove(id);else heldKeys.Add(id);return true;}
+        var p=new Point(s.X,s.Y);if(!ClientToScreen(target,ref p)||!SetCursorPos(p.X,p.Y))return false;
+        if(s.Flags==0)return true;if(!MouseEvent(s.Flags,s.Value))return false;
+        if(s.Flags==2||s.Flags==8||s.Flags==32)heldButtons.Add(s.Flags);else if(s.Flags!=2048)heldButtons.Remove(s.Flags/2);return true;
+    }
+    void StopAll(string message){
+        inputMode=Mode.Idle;armed=mapping=false;inputTimer.Stop();
+        if(keyboardHook!=IntPtr.Zero){UnhookWindowsHookEx(keyboardHook);keyboardHook=IntPtr.Zero;}
+        if(mouseHook!=IntPtr.Zero){UnhookWindowsHookEx(mouseHook);mouseHook=IntPtr.Zero;}
+        foreach(int id in heldKeys)KeyEvent(id&511,true,(id&512)!=0);heldKeys.Clear();
+        foreach(int key in heldBinds.Values)KeyEvent(key,true,IsExtended(key));heldBinds.Clear();
+        foreach(int down in heldButtons)MouseEvent(down*2,0);heldButtons.Clear();
+        if(hotkey){UnregisterHotKey(Handle,7221);hotkey=false;}RenderInput(message);
+    }
+    void RenderInput(string message){
+        bool free=inputMode==Mode.Idle&&!mapping;
+        record.Enabled=startClicks.Enabled=interval.Enabled=count.Enabled=clickButton.Enabled=free;play.Enabled=free&&steps.Count>0;
+        inputState.Text=message+"   |   "+steps.Count+" recorded events";
+        enableBinds.Enabled=inputMode==Mode.Idle&&(mapping||binds.Count>0);enableBinds.Text=mapping?"Disable bindings":"Enable bindings";
+        bindState.Text=mapping?"Bindings active across Windows. F8 disables them.":"Bindings off.";Note(message);
+    }
+}
+
+
+// ===== InputPages.cs =====
+using System;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    FlowLayoutPanel ToolPage(int page){
+        var panel=new FlowLayoutPanel{Dock=DockStyle.Fill,BackColor=Ink,AutoScroll=true,FlowDirection=FlowDirection.TopDown,WrapContents=false,Padding=new Padding(6)};
+        pages[page].Controls.Add(panel);return panel;
+    }
+    void SectionTitle(Control page,string title){var h=LabelText(title,Mint);h.Font=new Font(Font.FontFamily,16,FontStyle.Bold);h.Margin=new Padding(0,14,0,5);page.Controls.Add(h);}
+    static FlowLayoutPanel Line(Control page){var row=new FlowLayoutPanel{AutoSize=true,WrapContents=false,Margin=new Padding(0,4,0,6)};page.Controls.Add(row);return row;}
+    static NumericUpDown Number(Control row,int min,int max,int value){var n=new NumericUpDown{Minimum=min,Maximum=max,Value=value,Width=80,BackColor=Surface,ForeColor=Color.White};row.Controls.Add(n);return n;}
+    static ComboBox Options(Control row,object[] values,int width){
+        var c=new ComboBox{Width=width,DropDownStyle=ComboBoxStyle.DropDownList};c.Items.AddRange(values);c.SelectedIndex=0;row.Controls.Add(c);return c;
+    }
+    void InputPages(){
+        var page=ToolPage(4);SectionTitle(page,"Macro recorder");
+        page.Controls.Add(LabelText("Click Record, then switch to the window you want to record. F8 stops recording or playback.",Blue));
+        var actions=Line(page);record=Btn(actions,"Record",()=>BeginInput(Mode.Record));play=Btn(actions,"Play once",()=>BeginInput(Mode.Play));
+        Btn(actions,"Save macro",()=>MacroFile(true));Btn(actions,"Open macro",()=>MacroFile(false));
+        SectionTitle(page,"Auto clicker");var settings=Line(page);
+        settings.Controls.Add(LabelText("Button",Blue));clickButton=Options(settings,new object[]{"Left","Right","Middle"},82);
+        settings.Controls.Add(LabelText("Interval (ms)",Blue));interval=Number(settings,20,60000,200);
+        settings.Controls.Add(LabelText("Clicks (0 = continuous)",Blue));count=Number(settings,0,100000,10);
+        var clickActions=Line(page);startClicks=Btn(clickActions,"Start clicking",()=>BeginInput(Mode.Click));Btn(clickActions,"Stop  /  F8",()=>StopAll("Stopped."));
+        inputState=LabelText("",Blue);page.Controls.Add(inputState);
+        var keys=ToolPage(5);SectionTitle(keys,"Key remapping");keys.Controls.Add(LabelText("Choose a source and replacement key. Enable bindings to apply them while Pulse Panel is open.",Blue));
+        var choices=Enumerable.Range(65,26).Concat(Enumerable.Range(48,10)).Concat(Enumerable.Range(112,12)).Concat(new[]{8,9,13,27,32,33,34,35,36,37,38,39,40,45,46}).Where(k=>k!=(int)Keys.F8).Select(k=>(object)(Keys)k).ToArray();
+        var pair=Line(keys);pair.Controls.Add(LabelText("From",Blue));sourceKey=Options(pair,choices,104);pair.Controls.Add(LabelText("To",Blue));destKey=Options(pair,choices,104);destKey.SelectedIndex=1;
+        Btn(pair,"Set binding",()=>{if(mapping)throw new Exception("Disable bindings before editing.");int a=(int)(Keys)sourceKey.SelectedItem,b=(int)(Keys)destKey.SelectedItem;
+            if(a==b||binds.Any(x=>x.Key!=a&&x.Value==b))throw new Exception("Choose a different, unused replacement key.");binds[a]=b;SaveBinds();});
+        bindTable=Table("From|145","To|145");bindTable.Dock=DockStyle.None;bindTable.Size=new Size(380,145);keys.Controls.Add(bindTable);
+        var stored=Registry.GetValue(wipeKey,"KeyBindings",null) as string[];if(stored!=null)foreach(string line in stored){var parts=line.Split('=');int a,b;
+            if(parts.Length==2&&int.TryParse(parts[0],out a)&&int.TryParse(parts[1],out b)&&choices.Contains((Keys)a)&&choices.Contains((Keys)b)&&a!=b&&!binds.ContainsValue(b))binds[a]=b;}
+        var options=Line(keys);enableBinds=Btn(options,"Enable bindings",()=>{
+            if(mapping){StopAll("Bindings disabled.");return;}ReserveStop();mapping=true;try{Hooks();RenderInput("Key bindings enabled.");}catch{StopAll("Bindings unavailable.");throw;}});
+        Btn(options,"Remove selected",()=>{if(mapping)throw new Exception("Disable bindings before editing.");if(bindTable.SelectedItems.Count==1){binds.Remove((int)bindTable.SelectedItems[0].Tag);SaveBinds();}});
+        bindState=LabelText("",Blue);keys.Controls.Add(bindState);
+        keyboardCallback=OnKey;mouseCallback=OnMouse;inputTimer.Tick+=(s,e)=>InputTick();
+        FormClosing+=(s,e)=>{StopAll("Stopped.");inputTimer.Dispose();};
+        DisplayBinds();RenderInput("Ready.");
+    }
+    void DisplayBinds(){bindTable.Items.Clear();foreach(var kv in binds.OrderBy(x=>x.Key))Row(bindTable,((Keys)kv.Key).ToString(),((Keys)kv.Value).ToString()).Tag=kv.Key;}
+    void SaveBinds(){Registry.SetValue(wipeKey,"KeyBindings",binds.Select(k=>k.Key+"="+k.Value).ToArray(),RegistryValueKind.MultiString);DisplayBinds();RenderInput("Bindings saved.");}
+    void WriteMacro(BinaryWriter w){w.Write(0x50554C31);w.Write(steps.Count);foreach(var s in steps){w.Write(s.At);w.Write(s.Kind);w.Write(s.Value);w.Write(s.X);w.Write(s.Y);w.Write(s.Flags);}}
+    static System.Collections.Generic.List<Step> ReadMacro(BinaryReader r){if(r.ReadInt32()!=0x50554C31)throw new InvalidDataException("Unknown macro format.");int num=r.ReadInt32();
+                if(num<1||num>30000||r.BaseStream.Length!=8+24L*num)throw new InvalidDataException("Invalid macro size.");
+                var loaded=new System.Collections.Generic.List<Step>();int last=0;
+                for(int i=0;i<num;i++){var s=new Step{At=r.ReadInt32(),Kind=r.ReadInt32(),Value=r.ReadInt32(),X=r.ReadInt32(),Y=r.ReadInt32(),Flags=r.ReadInt32()};
+                    if(s.At<last||s.At>601000||!(s.Kind==1&&s.Value>0&&s.Value<256&&s.Value!=(int)Keys.F8&&s.Flags>=0&&s.Flags<=3||s.Kind==2&&new[]{0,2,4,8,16,32,64,2048}.Contains(s.Flags)))throw new InvalidDataException("Invalid macro event.");
+                    loaded.Add(s);last=s.At;}return loaded;}
+    void MacroFile(bool save){
+        if(inputMode!=Mode.Idle||mapping)throw new Exception("Stop the active input tool first.");
+        if(save&&steps.Count==0)throw new Exception("Record or open a macro first.");
+        using(FileDialog d=save?(FileDialog)new SaveFileDialog{AddExtension=true,DefaultExt="pulse"}:new OpenFileDialog()){
+            d.Filter="Pulse macro (*.pulse)|*.pulse";if(d.ShowDialog(this)!=DialogResult.OK)return;
+            if(save){using(var w=new BinaryWriter(File.Create(d.FileName))){WriteMacro(w);}}
+            else {using(var r=new BinaryReader(File.OpenRead(d.FileName))){var loaded=ReadMacro(r);steps.Clear();steps.AddRange(loaded);}}
+            RenderInput(save?"Macro saved.":"Macro loaded.");
+        }
+    }
+}
+
+
+// ===== Gemini.cs =====
+// C# REST adaptation of the Function Calling example from googleapis/js-genai.
+// Copyright Google LLC. Apache-2.0. See the embedded GeminiNotice resource.
+// Pulse Panel replaces the example light declaration with Windows tools and executes
+// validated function calls locally. The model never supplies runnable commands.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+sealed class GeminiClient {
+    static readonly HttpClient shared=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false}){
+        BaseAddress=new Uri("https://generativelanguage.googleapis.com/v1beta/"),Timeout=TimeSpan.FromSeconds(45),MaxResponseContentBufferSize=2000000};
+    readonly HttpClient http;
+    internal GeminiClient(HttpClient transport=null){http=transport??shared;}
+    readonly JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=2000000};
+    internal const string Source="https://github.com/googleapis/js-genai#function-calling";
+    internal static readonly string[] Settings={"apps_theme","windows_theme","file_extensions","hidden_files","pointer_speed","keyboard_repeat_speed","keyboard_repeat_delay","device_color"};
+    internal sealed class Change {
+        internal string Setting,Value;
+        internal static Change Parse(string setting,string value){
+            if(!Settings.Contains(setting))throw new FormatException("Unknown Windows setting.");
+            int max=setting=="pointer_speed"?20:setting=="keyboard_repeat_speed"?31:3;
+            bool valid;
+            switch(setting){
+                case "apps_theme":case "windows_theme":valid=value=="dark"||value=="light";break;
+                case "file_extensions":case "hidden_files":valid=value=="show"||value=="hide";break;
+                case "device_color":valid=Regex.IsMatch(value??"",@"^#[0-9A-Fa-f]{6}\z");break;
+                default:int number;valid=int.TryParse(value,NumberStyles.None,CultureInfo.InvariantCulture,out number)&&number>=(setting=="pointer_speed"?1:0)&&number<=max;break;
+            }
+            if(!valid)throw new FormatException("Invalid value for "+setting.Replace('_',' ')+".");
+            return new Change{Setting=setting,Value=value};
+        }
+    }
+    internal sealed class Reply{public List<Change> Changes=new List<Change>();public string Message="";}
+    static Dictionary<string,object> Map(object o){return o as Dictionary<string,object>??new Dictionary<string,object>();}
+    static object Field(object o,string key){object v;return Map(o).TryGetValue(key,out v)?v:null;}
+    static object[] Items(object o){return o as object[]??new object[0];}
+    async Task<object> Send(string path,string key,object body,CancellationToken token){
+        using(var req=new HttpRequestMessage(body==null?HttpMethod.Get:HttpMethod.Post,path)){
+            req.Headers.Add("x-goog-api-key",key);
+            if(body!=null)req.Content=new StringContent(json.Serialize(body),Encoding.UTF8,"application/json");
+            using(var res=await http.SendAsync(req,token)){
+                if(!res.IsSuccessStatusCode){
+                    int c=(int)res.StatusCode;
+                    throw new InvalidOperationException(c==401||c==403?"Google denied access. Check the key and its API restrictions.":c==429?"Gemini quota or rate limit reached.":c==404?"This Gemini model is unavailable. Reconnect and select another.":c==400?"Google rejected the request. Check the key or try another model.":"Gemini returned HTTP "+c+".");
+                }
+                return json.DeserializeObject(await res.Content.ReadAsStringAsync());
+            }
+        }
+    }
+    internal async Task<string[]> Models(string key,CancellationToken token){
+        var names=new HashSet<string>();var cursors=new HashSet<string>();string cursor="";
+        do{
+            var page=await Send("models?pageSize=100"+(cursor==""?"":"&pageToken="+Uri.EscapeDataString(cursor)),key,null,token);
+            foreach(var item in Items(Field(page,"models"))){
+                string name=Field(item,"name") as string;
+                if(ValidModel(name)&&Items(Field(item,"supportedGenerationMethods")).Contains("generateContent"))names.Add(name);
+            }
+            cursor=Field(page,"nextPageToken") as string??"";
+        }while(cursor!=""&&cursors.Add(cursor));
+        return names.OrderBy(m=>m.Contains("flash")&&!m.Contains("image")&&!m.Contains("tts")&&!m.Contains("preview")?0:1).ThenByDescending(m=>m,StringComparer.Ordinal).ToArray();
+    }
+    static bool ValidModel(string name){return name!=null&&Regex.IsMatch(name,@"^models/gemini-[a-zA-Z0-9._-]+\z");}
+    internal async Task<Reply> Ask(string key,string model,string prompt,CancellationToken token){
+        if(!ValidModel(model))throw new ArgumentException("Select a Gemini model.");
+        var declaration=new {name="set_windows_setting",description="Apply one explicitly requested setting. Values: apps_theme/windows_theme dark or light; file_extensions/hidden_files show or hide; pointer_speed 1..20; keyboard_repeat_speed 0..31; keyboard_repeat_delay 0..3 (0 shortest); device_color #RRGGBB.",parameters=new {type="OBJECT",properties=new {setting=new {type="STRING",@enum=Settings},value=new {type="STRING"}},required=new[]{"setting","value"}}};
+        var read=new {name="read_windows_setting",description="Read the actual current Windows setting.",parameters=new {type="OBJECT",properties=new {setting=new {type="STRING",@enum=Settings}},required=new[]{"setting"}}};
+        var body=new {systemInstruction=new {parts=new[]{new {text="You are Pulse Panel. Use tools only for clear requests to change supported settings. Use read_windows_setting for current values. For general questions or ambiguous requests answer in plain text or ask for clarification. Never claim an action has happened; the local client reports actual results. No other actions are available."}}},contents=new[]{new {role="user",parts=new[]{new {text=prompt}}}},tools=new[]{new {functionDeclarations=new object[]{declaration,read}}},toolConfig=new {functionCallingConfig=new {mode="AUTO"}}};
+        return Decode(await Send(model+":generateContent",key,body,token));
+    }
+    internal static Reply Decode(object response){
+        var candidate=Items(Field(response,"candidates")).FirstOrDefault();
+        if(!Object.Equals(Field(candidate,"finishReason"),"STOP"))throw new InvalidOperationException("Gemini did not finish a complete response. No changes applied.");
+        var reply=new Reply();var text=new List<string>();
+        foreach(var part in Items(Field(Field(candidate,"content"),"parts"))){
+            var call=Field(part,"functionCall");
+            if(call!=null){
+                bool read=Object.Equals(Field(call,"name"),"read_windows_setting");if(!read&&!Object.Equals(Field(call,"name"),"set_windows_setting"))throw new FormatException("Unsupported action.");
+                var args=Map(Field(call,"args"));if(args.Count!=(read?1:2))throw new FormatException("Unexpected action parameters.");
+                string setting=Field(args,"setting") as string;if(!Settings.Contains(setting))throw new FormatException("Unsupported setting.");var change=read?new Change{Setting=setting}:Change.Parse(setting,Field(args,"value") as string);
+                if(reply.Changes.Any(c=>c.Setting==change.Setting))throw new FormatException("Conflicting or duplicate changes. Ask for one value per setting.");
+                reply.Changes.Add(change);
+            }else if(!Object.Equals(Field(part,"thought"),true)&&Field(part,"text") is string)text.Add((string)Field(part,"text"));
+        }
+        reply.Message=String.Join(Environment.NewLine,text);
+        if(reply.Changes.Count==0&&String.IsNullOrWhiteSpace(reply.Message))throw new FormatException("Gemini returned no supported action or answer.");
+        return reply;
+    }
+}
+
+
+// ===== WindowsAssistant.cs =====
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    readonly GeminiClient gemini=new GeminiClient();
+    readonly CancellationTokenSource aiLifetime=new CancellationTokenSource();
+    string sessionKey;
+    TextBox keyBox,requestBox,aiResult;
+    ComboBox modelBox;
+    Button connectAi,applyAi;
+    Label connection;
+    bool aiBusy;
+    readonly List<string> conversation=new List<string>();
+    string lastSetting;
+    void FinishTurn(string prompt,string response){
+        if(closing)return;
+        conversation.Add("You: "+prompt+Environment.NewLine+"Assistant: "+response);
+        while(conversation.Count>4)conversation.RemoveAt(0);
+        aiResult.Text=String.Join(Environment.NewLine+Environment.NewLine,conversation);
+        aiResult.SelectionStart=aiResult.TextLength;aiResult.ScrollToCaret();
+    }
+    string WithHistory(string prompt){
+        var history=String.Join("\n",conversation);if(history.Length>5000)history=history.Substring(history.Length-5000);
+        return history.Length==0?prompt:"Previous turns for reference only. Do not repeat completed actions.\n"+history+"\nCurrent user request: "+prompt;
+    }
+    void AssistantPage(){
+        var page=ToolPage(6);
+        SectionTitle(page,"Assistant engine");var engines=Line(page);assistantMode=Options(engines,new object[]{"Instant commands","Offline AI","Gemini"},175);Btn(engines,"Enable offline AI (about 1 GB model + runtime)",SetupOffline);
+        SectionTitle(page,"Optional Gemini connection");
+        var row=Line(page);
+        keyBox=new TextBox{UseSystemPasswordChar=true,Width=280,MaxLength=512,BackColor=Surface,ForeColor=Color.White,AccessibleName="Gemini API key"};row.Controls.Add(keyBox);
+        connectAi=Btn(row,"Connect",()=>ConnectAi());
+        Btn(row,"Get API key",()=>Process.Start(new ProcessStartInfo("https://aistudio.google.com/apikey"){UseShellExecute=true}));
+        connection=LabelText("Enter your own key. It stays in memory until disconnect or exit.",Blue);page.Controls.Add(connection);
+        var models=Line(page);models.Controls.Add(LabelText("Model",Blue));modelBox=new ComboBox{Width=340,DropDownStyle=ComboBoxStyle.DropDownList};models.Controls.Add(modelBox);
+        SectionTitle(page,"Change a Windows setting");
+        page.Controls.Add(LabelText("Themes, file extensions, hidden files, pointer speed, keyboard repeat, and compatible RGB lighting.",Blue));
+        requestBox=new TextBox{Multiline=true,Height=58,Width=600,MaxLength=3500,BackColor=Surface,ForeColor=Color.White,AccessibleName="Request to Gemini",ScrollBars=ScrollBars.Vertical};page.Controls.Add(requestBox);
+        var samples=Line(page);foreach(var prompt in new[]{"Show file extensions","Set pointer speed to 12","Switch apps to dark mode"}){Btn(samples,prompt,()=>requestBox.Text=prompt);}
+        var submit=Line(page);applyAi=Btn(submit,"Ask & apply",()=>AskAi());applyAi.ForeColor=Ink;applyAi.BackColor=Mint;
+        Btn(submit,"Undo last change",()=>{if(!aiBusy)aiResult.Text=UndoSetting();});Btn(submit,"New chat",()=>{if(!aiBusy){conversation.Clear();lastSetting=null;aiResult.Clear();}});Btn(submit,"Source & license",ShowGeminiNotice);
+        aiResult=new TextBox{Multiline=true,ReadOnly=true,Width=600,Height=100,ScrollBars=ScrollBars.Vertical,BackColor=Surface,ForeColor=Color.White,Text="Instant commands work offline. Ask what a setting is, change it, or undo your last change. Gemini mode sends unmatched requests to Google."};page.Controls.Add(aiResult);
+        assistantMode.SelectedIndexChanged+=(s,e)=>{conversation.Clear();lastSetting=null;aiResult.Clear();AiButtons();};requestBox.TextChanged+=(s,e)=>AiButtons();AiButtons();
+        FormClosing+=(s,e)=>{aiLifetime.Cancel();sessionKey=null;keyBox.Clear();};
+    }
+    void AiButtons(){
+        bool connected=sessionKey!=null;
+        connectAi.Text=connected?"Disconnect":"Connect";connectAi.Enabled=!aiBusy;keyBox.Enabled=!connected&&!aiBusy;
+        modelBox.Enabled=connected&&!aiBusy;requestBox.Enabled=!aiBusy;
+        assistantMode.Enabled=!aiBusy;applyAi.Enabled=!aiBusy&&(assistantMode.SelectedIndex!=2||(connected&&modelBox.SelectedItem!=null))&&!String.IsNullOrWhiteSpace(requestBox.Text);
+    }
+    async void ConnectAi(){
+        if(aiBusy)return;
+        if(sessionKey!=null){assistantMode.SelectedIndex=0;sessionKey=null;keyBox.Clear();modelBox.Items.Clear();connection.Text="Disconnected. The key was removed from this session.";AiButtons();return;}
+        string key=keyBox.Text.Trim();if(key.Length==0){connection.Text="Enter your Gemini API key first.";return;}
+        aiBusy=true;AiButtons();connection.Text="Checking available Gemini models...";
+        try{var models=await gemini.Models(key,aiLifetime.Token);if(closing)return;
+            if(models.Length==0)throw new Exception("This key returned no Gemini text models.");
+            modelBox.Items.Clear();modelBox.Items.AddRange(models);modelBox.SelectedIndex=0;sessionKey=key;assistantMode.SelectedIndex=2;keyBox.Clear();connection.Text="Connected to Gemini for this session.";
+        }catch(Exception ex){if(!closing)connection.Text=ex is TaskCanceledException?"Connection timed out.":ex.Message;}
+        finally{aiBusy=false;if(!closing)AiButtons();}
+    }
+    async void AskAi(){
+        if(aiBusy)return;
+        string current=requestBox.Text.Trim();aiBusy=true;AiButtons();aiResult.Text="Processing...";
+        try{string setting,value;string prompt=current;if(lastSetting!=null)prompt=System.Text.RegularExpressions.Regex.Replace(prompt,@"^(set|switch) it to ","set "+lastSetting.Replace('_',' ')+" to ",System.Text.RegularExpressions.RegexOptions.IgnoreCase);if(LocalIntent(prompt,out setting,out value)){var text=LocalResult(setting,value);if(GeminiClient.Settings.Contains(setting))lastSetting=setting;FinishTurn(current,text);return;}if(assistantMode.SelectedIndex==0){FinishTurn(current,"Try Show file extensions, What is my pointer speed?, or Switch apps to dark mode. Select Offline AI or Gemini for other wording and questions.");return;}if(assistantMode.SelectedIndex==1){FinishTurn(current,await OfflineAsk(WithHistory(prompt)));return;}if(sessionKey==null)return;var reply=await gemini.Ask(sessionKey,(string)modelBox.SelectedItem,WithHistory(prompt),aiLifetime.Token);
+            if(closing||aiLifetime.IsCancellationRequested)return;
+            if(reply.Changes.Count==0){FinishTurn(current,reply.Message);return;}
+            var report=new List<string>();
+            foreach(var c in reply.Changes){try{report.Add(c.Value==null?LocalResult(c.Setting,null):ApplyRemember(c));}
+                catch(Exception ex){report.Add("Failed: "+c.Setting.Replace('_',' ')+" - "+ex.Message);break;}}
+            FinishTurn(current,String.Join(Environment.NewLine,report));
+        }catch(Exception ex){if(!closing)aiResult.Text=ex is TaskCanceledException?"Gemini timed out.":ex.Message;}
+        finally{aiBusy=false;if(!closing)AiButtons();}
+    }
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW",SetLastError=true)]static extern bool PutParameter(uint action,uint param,IntPtr data,uint flags);
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW",SetLastError=true)]static extern bool ReadParameter(uint action,uint param,out int data,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr SendMessageTimeout(IntPtr wnd,uint msg,IntPtr wparam,string topic,uint flags,uint timeout,out IntPtr result);
+    [DllImport("shell32.dll")]static extern void SHChangeNotify(int change,uint flags,IntPtr item1,IntPtr item2);
+    string ApplySetting(GeminiClient.Change c){
+        string name=c.Setting.Replace('_',' ');
+        if(c.Setting=="device_color"){
+            SetLighting(ColorTranslator.FromHtml(c.Value));return lightingState.Text;
+        }
+        if(c.Setting=="pointer_speed"||c.Setting.StartsWith("keyboard_",StringComparison.Ordinal)){
+            int value=Int32.Parse(c.Value);bool mouse=c.Setting=="pointer_speed",speed=c.Setting=="keyboard_repeat_speed";
+            uint setter=mouse?0x71u:speed?0x0bu:0x17u,getter=mouse?0x70u:speed?0x0au:0x16u;int actual;
+            if(!PutParameter(setter,mouse?0u:(uint)value,mouse?new IntPtr(value):IntPtr.Zero,3))throw new Win32Exception();
+            if(!ReadParameter(getter,0,out actual,0)||actual!=value)throw new Exception("Windows did not confirm the requested value.");
+        }else{
+            bool theme=c.Setting=="apps_theme"||c.Setting=="windows_theme";
+            string path=theme?@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize":@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            string key;int value;
+            switch(c.Setting){
+                case "apps_theme":key="AppsUseLightTheme";value=c.Value=="light"?1:0;break;
+                case "windows_theme":key="SystemUsesLightTheme";value=c.Value=="light"?1:0;break;
+                case "file_extensions":key="HideFileExt";value=c.Value=="show"?0:1;break;
+                case "hidden_files":key="Hidden";value=c.Value=="show"?1:2;break;
+                default:throw new InvalidOperationException("Unsupported setting.");
+            }
+            using(var k=Registry.CurrentUser.CreateSubKey(path)){
+                k.SetValue(key,value,RegistryValueKind.DWord);
+                if(!Object.Equals(k.GetValue(key),value))throw new IOException("Windows did not save this setting.");
+            }
+            IntPtr result;SendMessageTimeout(new IntPtr(0xffff),0x1a,IntPtr.Zero,theme?"ImmersiveColorSet":"ShellState",2,150,out result);
+            if(!theme)SHChangeNotify(0x08000000,0,IntPtr.Zero,IntPtr.Zero);
+        }
+        return "Applied "+name+" = "+c.Value+".";
+    }
+    void ShowGeminiNotice(){
+        using(var f=new Form{Text="Gemini integration - source and license",Size=new Size(700,480),StartPosition=FormStartPosition.CenterParent})
+        using(var reader=new StreamReader(typeof(PanelApp).Assembly.GetManifestResourceStream("GeminiNotice"))){
+            f.Controls.Add(new TextBox{Text=reader.ReadToEnd().Replace("\r\n","\n").Replace("\n","\r\n"),Multiline=true,ReadOnly=true,Dock=DockStyle.Fill,ScrollBars=ScrollBars.Vertical});
+            f.ShowDialog(this);
+        }
+    }
+}
+
+
+// ===== Charts.cs =====
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.Linq;
+using System.Windows.Forms;
+
+partial class PanelApp {
+    FlowLayoutPanel plots;
+    readonly Dictionary<string,Trend> trends=new Dictionary<string,Trend>();
+    bool chartMode;
+    Button chartSwitch;
+    void MakeMonitor(){
+        var page=pages[2];var host=new Panel{Dock=DockStyle.Fill};page.Controls.Add(host);
+        monitor=Table("Component|220","Reading|165","Sensor or source|560");host.Controls.Add(monitor);
+        plots=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoScroll=true,Visible=false,WrapContents=true};host.Controls.Add(plots);
+        var b=Bar(page,52);chartSwitch=Btn(b,"Show charts",()=>SelectCharts(!chartMode));b.Controls.Add(LabelText("3-second samples  /  3-minute history while Monitoring is open",Blue));
+        plots.SizeChanged+=(s,e)=>{foreach(var t in trends.Values)t.Width=Math.Max(280,(plots.ClientSize.Width-32)/(plots.ClientSize.Width>=650?2:1));};
+        SelectCharts(Object.Equals(Microsoft.Win32.Registry.GetValue(wipeKey,"ChartView",0),1),false);
+    }
+    void SelectCharts(bool show,bool save=true){
+        chartMode=show;monitor.Visible=!show;plots.Visible=show;chartSwitch.Text=show?"Show table":"Show charts";
+        if(save)Microsoft.Win32.Registry.SetValue(wipeKey,"ChartView",show?1:0);
+    }
+    void SampleCharts(List<string[]> rows){
+        var now=DateTime.UtcNow;var seen=new HashSet<string>();
+        foreach(var r in rows){
+            string id=r[0]+(r[2].StartsWith("/")?r[2]:"");seen.Add(id);
+            Trend t;if(!trends.TryGetValue(id,out t)){t=new Trend{Width=Math.Max(280,(plots.ClientSize.Width-32)/(plots.ClientSize.Width>=650?2:1)),Height=136,Margin=new Padding(3),BackColor=Surface,ForeColor=Mint,Font=Font};plots.Controls.Add(t);trends[id]=t;}
+            double v=0;string reading=r.Length>3?r[3]:r[1],unit=reading.EndsWith("%")?"%":reading.EndsWith("RPM")?"RPM":reading.EndsWith("C")?"°C":"";
+            string number=new string(reading.TakeWhile(c=>Char.IsDigit(c)||c=='-'||c=='.'||c==',').ToArray());
+            bool ok=unit!=""&&double.TryParse(number,out v);
+            t.UpdatePoint(now,r[0],ok?reading:r[1],unit,ok?(double?)v:null);
+        }
+        foreach(var id in trends.Keys.Where(k=>!seen.Contains(k)).ToArray()){trends[id].Dispose();trends.Remove(id);}
+    }
+    sealed class Trend:Control{
+        readonly List<KeyValuePair<DateTime,double?>> samples=new List<KeyValuePair<DateTime,double?>>();
+        string title="",reading="",unit="";
+        public Trend(){DoubleBuffered=true;}
+        public void UpdatePoint(DateTime now,string label,string value,string suffix,double? y){title=label;reading=value;unit=suffix;samples.RemoveAll(p=>(now-p.Key).TotalSeconds>180);samples.Add(new KeyValuePair<DateTime,double?>(now,y));Invalidate();}
+        protected override void OnPaint(PaintEventArgs e){
+            base.OnPaint(e);if(samples.Count==0)return;
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+            TextRenderer.DrawText(g,title,Font,new Rectangle(10,7,Width-110,26),Color.White,TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g,reading,Font,new Rectangle(Width-120,7,110,26),Mint,TextFormatFlags.Right);
+            var recent=samples.Where(p=>p.Value.HasValue).ToList();if(recent.Count==0){TextRenderer.DrawText(g,"Waiting for sensor data",Font,new Point(10,62),Blue);return;}
+            double max=unit=="%"?100:Math.Max(1,Math.Ceiling(recent.Max(p=>p.Value.Value)/10)*10),min=Math.Min(0,recent.Min(p=>p.Value.Value));
+            var area=new RectangleF(48,38,Math.Max(30,Width-64),61);
+            using(var grid=new Pen(Color.FromArgb(72,76,103)))foreach(float y in new[]{area.Top,area.Top+area.Height/2,area.Bottom})g.DrawLine(grid,area.Left,y,area.Right,y);
+            TextRenderer.DrawText(g,max.ToString("0"),Font,new Point(3,31),Blue);TextRenderer.DrawText(g,min.ToString("0"),Font,new Point(3,88),Blue);
+            TextRenderer.DrawText(g,"−3 min",Font,new Point(38,103),Blue);TextRenderer.DrawText(g,"now",Font,new Point(Width-41,103),Blue);
+            DateTime end=samples[samples.Count-1].Key,last=DateTime.MinValue;PointF? prev=null;
+            using(var pen=new Pen(Mint,2f))using(var dot=new SolidBrush(Mint))foreach(var sample in samples){
+                if(!sample.Value.HasValue){prev=null;continue;}float x=area.Right-(float)((end-sample.Key).TotalSeconds/180)*area.Width,y=area.Bottom-(float)((sample.Value.Value-min)/(max-min))*area.Height;var pt=new PointF(x,y);
+                if(prev.HasValue&&(sample.Key-last).TotalSeconds<8)g.DrawLine(pen,prev.Value,pt);else g.FillEllipse(dot,x-2,y-2,4,4);prev=pt;last=sample.Key;
+            }
+        }
+    }
+}
+
+
+// ===== Profiles.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    public sealed class ProfileData{
+        public int Version{get;set;} public string[] Keys{get;set;} public string Accent{get;set;} public bool? Charts{get;set;}
+        public int? Interval{get;set;} public int? Count{get;set;} public int? Button{get;set;}
+        public string Macro{get;set;} public string[] Wipe{get;set;}
+    }
+    sealed class DriveAccount{public string Folder,User;public override string ToString(){return User;}}
+    ComboBox driveAccounts,accentChoice;
+    CheckBox shareKeys,shareLook,shareMacro,shareWipe;
+    Label profileStatus;Button backup,restore;
+    static readonly string[] AccentNames={"Cyan","Mint","Violet"};
+    static readonly Color[] AccentColors={Color.FromArgb(17,237,239),Color.FromArgb(93,249,164),Color.FromArgb(189,147,255)};
+    void SetAccent(int i){
+        if(i<0||i>=AccentColors.Length)return;Color old=Mint;Mint=AccentColors[i];var controls=new Stack<Control>();controls.Push(this);
+        while(controls.Count>0){var c=controls.Pop();if(c.ForeColor==old)c.ForeColor=Mint;if(c.BackColor==old)c.BackColor=Mint;foreach(Control child in c.Controls)controls.Push(child);}
+        Registry.SetValue(wipeKey,"Accent",AccentNames[i]);Invalidate(true);
+    }
+    CheckBox Include(Control parent,string label,bool on){var c=new CheckBox{Text=label,AutoSize=true,Checked=on,ForeColor=Blue};parent.Controls.Add(c);return c;}
+    void AccountsPage(){
+        var p=ToolPage(7);SectionTitle(p,"Local profile");p.Controls.Add(LabelText("Windows user: "+Environment.UserName+"   /   Available offline",Blue));
+        var look=Line(p);look.Controls.Add(LabelText("Accent",Blue));accentChoice=Options(look,AccentNames,120);
+        int a=Array.IndexOf(AccentNames,Registry.GetValue(wipeKey,"Accent","Cyan") as string);accentChoice.SelectedIndex=Math.Max(0,a);
+        if(a>0)SetAccent(a);accentChoice.SelectedIndexChanged+=(s,e)=>SetAccent(accentChoice.SelectedIndex);
+        var opts=Line(p);shareKeys=Include(opts,"Key binds",true);shareLook=Include(opts,"Appearance & clicker",true);shareMacro=Include(opts,"Current macro",false);shareWipe=Include(opts,"Wipe list",false);
+        p.Controls.Add(LabelText("Included items replace their local copies on restore. A macro may contain typed text.",Blue));
+        var files=Line(p);Btn(files,"Export profile",()=>ProfileFile(true));Btn(files,"Import profile",()=>ProfileFile(false));
+        SectionTitle(p,"Microsoft account & sync");p.Controls.Add(LabelText("Back up or restore through your OneDrive folder. OneDrive handles sign-in and transfer.",Blue));
+        var accounts=Line(p);driveAccounts=new ComboBox{Width=280,DropDownStyle=ComboBoxStyle.DropDownList};accounts.Controls.Add(driveAccounts);
+        Btn(accounts,"Open OneDrive / sign in",LaunchDrive);Btn(accounts,"Refresh accounts",FindDrives);
+        var cloud=Line(p);backup=Btn(cloud,"Back up to OneDrive",()=>CloudFile(true));restore=Btn(cloud,"Restore on this PC",()=>CloudFile(false));
+        profileStatus=LabelText("",Blue);p.Controls.Add(profileStatus);FindDrives();
+        interval.Value=ReadPref("ClickInterval",200,20,60000);count.Value=ReadPref("ClickCount",10,0,100000);clickButton.SelectedIndex=ReadPref("ClickButton",0,0,2);
+        interval.ValueChanged+=(s,e)=>Registry.SetValue(wipeKey,"ClickInterval",(int)interval.Value);count.ValueChanged+=(s,e)=>Registry.SetValue(wipeKey,"ClickCount",(int)count.Value);clickButton.SelectedIndexChanged+=(s,e)=>Registry.SetValue(wipeKey,"ClickButton",clickButton.SelectedIndex);
+    }
+    static int ReadPref(string name,int initial,int min,int max){var v=Registry.GetValue(wipeKey,name,initial);return v is int&&(int)v>=min&&(int)v<=max?(int)v:initial;}
+    void LaunchDrive(){
+        foreach(var root in new[]{Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)})
+        {var exe=Path.Combine(root,@"Microsoft OneDrive\OneDrive.exe");if(!File.Exists(exe))exe=Path.Combine(root,@"Microsoft\OneDrive\OneDrive.exe");if(File.Exists(exe)){Process.Start(new ProcessStartInfo(exe){UseShellExecute=true});profileStatus.Text="Finish OneDrive setup, then click Refresh accounts.";return;}}
+        Process.Start(new ProcessStartInfo("https://www.microsoft.com/microsoft-365/onedrive/download"){UseShellExecute=true});
+    }
+    void FindDrives(){
+        driveAccounts.Items.Clear();
+        try{using(var k=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\OneDrive\Accounts"))if(k!=null)foreach(var sub in k.GetSubKeyNames()){
+            using(var item=k.OpenSubKey(sub)){if(item==null)continue;var dir=item.GetValue("UserFolder") as string;if(!String.IsNullOrEmpty(dir)&&Directory.Exists(dir))
+                driveAccounts.Items.Add(new DriveAccount{Folder=dir,User=item.GetValue("UserEmail") as string??sub});}}
+        }catch(System.Security.SecurityException){}catch(UnauthorizedAccessException){}
+        if(driveAccounts.Items.Count==0){var personal=Environment.GetEnvironmentVariable("OneDriveConsumer")??Environment.GetEnvironmentVariable("OneDrive");if(!String.IsNullOrWhiteSpace(personal)&&Directory.Exists(personal))driveAccounts.Items.Add(new DriveAccount{Folder=personal,User=Path.GetFileName(personal)});}
+        backup.Enabled=restore.Enabled=driveAccounts.Items.Count>0;
+        if(backup.Enabled){driveAccounts.SelectedIndex=0;profileStatus.Text="OneDrive folder detected. Transfer status is available in OneDrive.";}
+        else profileStatus.Text="Using your local profile. Sign in to OneDrive to enable backup.";
+    }
+    void ProfileFile(bool save){
+        using(FileDialog d=save?(FileDialog)new SaveFileDialog{FileName="PulsePanel-profile.json"}:new OpenFileDialog()){
+            d.Filter="Pulse Panel profile (*.json)|*.json";if(d.ShowDialog(this)==DialogResult.OK)TransferProfile(d.FileName,save);}
+    }
+    void CloudFile(bool save){
+        var account=driveAccounts.SelectedItem as DriveAccount;if(account==null||!Directory.Exists(account.Folder))throw new IOException("Refresh your OneDrive accounts.");
+        var dir=Path.Combine(account.Folder,@"Apps\Pulse Panel");var path=Path.Combine(dir,"profile.json");
+        if(save){if(File.Exists(path)&&MessageBox.Show(this,"Replace the existing OneDrive backup?","Back up profile",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;Directory.CreateDirectory(dir);}
+        TransferProfile(path,save);
+    }
+    ProfileData ExportData(){
+        var p=new ProfileData{Version=1};
+        if(shareKeys.Checked)p.Keys=binds.Select(k=>k.Key+"="+k.Value).ToArray();
+        if(shareLook.Checked){p.Accent=(string)accentChoice.SelectedItem;p.Charts=chartMode;p.Interval=(int)interval.Value;p.Count=(int)count.Value;p.Button=clickButton.SelectedIndex;}
+        if(shareWipe.Checked)p.Wipe=wipePaths.ToArray();
+        if(shareMacro.Checked&&steps.Count>0)using(var ms=new MemoryStream()){using(var w=new BinaryWriter(ms,System.Text.Encoding.UTF8,true))WriteMacro(w);p.Macro=Convert.ToBase64String(ms.ToArray());}
+        return p;
+    }
+    void TransferProfile(string path,bool save){
+        if(!shareKeys.Checked&&!shareLook.Checked&&!shareMacro.Checked&&!shareWipe.Checked)throw new Exception("Select at least one profile section.");
+        if(inputMode!=Mode.Idle||mapping||wiping)throw new Exception("Stop active input tools or the wipe before transferring a profile.");
+        if(save){
+            var tmp=Path.Combine(Path.GetDirectoryName(path),".pulse-"+Guid.NewGuid().ToString("N")+".tmp");
+            try{File.WriteAllText(tmp,codec.Serialize(ExportData()));if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);}finally{if(File.Exists(tmp))File.Delete(tmp);}
+            profileStatus.Text="Saved "+Path.GetFileName(path)+".";return;
+        }
+        if(!File.Exists(path)||new FileInfo(path).Length>1600000)throw new IOException("Profile is missing or too large.");
+        var data=codec.Deserialize<ProfileData>(File.ReadAllText(path));if(data==null||data.Version!=1)throw new InvalidDataException("Unsupported profile version.");
+        var keys=new Dictionary<int,int>();if(shareKeys.Checked&&data.Keys!=null)foreach(var line in data.Keys){
+            var split=(line??"").Split('=');int a,b;if(split.Length!=2||!int.TryParse(split[0],out a)||!int.TryParse(split[1],out b)||a==b||!sourceKey.Items.Contains((Keys)a)||!sourceKey.Items.Contains((Keys)b)||keys.ContainsKey(a)||keys.ContainsValue(b))throw new InvalidDataException("Invalid key binding.");keys.Add(a,b);}
+        List<Step> imported=null;if(shareMacro.Checked&&data.Macro!=null)using(var r=new BinaryReader(new MemoryStream(Convert.FromBase64String(data.Macro))))imported=ReadMacro(r);
+        if(shareLook.Checked&&(data.Accent!=null&&!AccentNames.Contains(data.Accent)||data.Interval<20||data.Interval>60000||data.Count<0||data.Count>100000||data.Button<0||data.Button>2))throw new InvalidDataException("Invalid profile preferences.");
+        string[] reviewed=null;if(shareWipe.Checked&&data.Wipe!=null)reviewed=ReviewPaths(data.Wipe);
+        if(shareKeys.Checked&&data.Keys!=null){binds.Clear();foreach(var k in keys)binds.Add(k.Key,k.Value);SaveBinds();}
+        if(shareLook.Checked){if(data.Accent!=null)accentChoice.SelectedItem=data.Accent;if(data.Charts.HasValue)SelectCharts(data.Charts.Value);if(data.Interval.HasValue)interval.Value=data.Interval.Value;if(data.Count.HasValue)count.Value=data.Count.Value;if(data.Button.HasValue)clickButton.SelectedIndex=data.Button.Value;}
+        if(imported!=null){steps.Clear();steps.AddRange(imported);RenderInput("Restored macro. Ready to play.");}
+        if(reviewed!=null){Registry.SetValue(wipeKey,"WipeApps",reviewed,RegistryValueKind.MultiString);wipePaths.Clear();wipePaths.UnionWith(reviewed);UpdateWipeButtons();}
+        profileStatus.Text="Restore complete. Only selected sections present in the profile were applied.";
+    }
+    string[] ReviewPaths(string[] paths){
+        using(var f=new Form{Text="Choose wipe paths to restore on this PC",Size=new Size(680,370),StartPosition=FormStartPosition.CenterParent}){
+            var list=new CheckedListBox{Dock=DockStyle.Fill,CheckOnClick=true,HorizontalScrollbar=true};f.Controls.Add(list);
+            foreach(var path in paths.Distinct(pathComparer))if(!String.IsNullOrEmpty(path)&&Path.IsPathRooted(path)&&path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)&&File.Exists(path))list.Items.Add(path,false);
+            var row=new FlowLayoutPanel{Dock=DockStyle.Bottom,Height=50};f.Controls.Add(row);Btn(row,"Replace list with checked paths",()=>f.DialogResult=DialogResult.OK);Btn(row,"Skip wipe list",()=>f.DialogResult=DialogResult.Cancel);
+            return f.ShowDialog(this)==DialogResult.OK?list.CheckedItems.Cast<string>().ToArray():null;
+        }
+    }
+}
+
+
+// ===== Offline.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+partial class PanelApp {
+    static readonly HttpClient localHttp=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
+        BaseAddress=new Uri("http://127.0.0.1:11434/"),Timeout=TimeSpan.FromMinutes(35)};
+    const string localModel="qwen2.5:1.5b";
+    readonly JavaScriptSerializer codec=new JavaScriptSerializer{MaxJsonLength=2000000};
+    ComboBox assistantMode;
+    static string OllamaExe(){return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Programs\Ollama\ollama.exe");}
+    async Task<bool> ModelServer(){
+        try{using(var ts=CancellationTokenSource.CreateLinkedTokenSource(aiLifetime.Token)){ts.CancelAfter(1200);using(var res=await localHttp.GetAsync("api/version",ts.Token))return res.IsSuccessStatusCode;}}
+        catch(HttpRequestException){return false;}catch(TaskCanceledException){return false;}
+    }
+    async void SetupOffline(){
+        if(aiBusy)return;aiBusy=true;AiButtons();
+        try{
+            if(!await ModelServer()){
+                if(!File.Exists(OllamaExe())){
+                    string winget=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Microsoft\WindowsApps\winget.exe");
+                    if(!File.Exists(winget))throw new Exception("Install Ollama from ollama.com/download/windows, then click Enable offline AI again.");
+                    aiResult.Text="Installing the Ollama runtime using Windows Package Manager...";
+                    using(var p=Process.Start(new ProcessStartInfo(winget,"install --id Ollama.Ollama --exact --source winget --accept-package-agreements --accept-source-agreements --silent"){UseShellExecute=false,CreateNoWindow=true})){
+                        await Task.Run(()=>p.WaitForExit());if(!File.Exists(OllamaExe())&&!await ModelServer())throw new Exception("Ollama installation did not finish. Windows Package Manager exit code "+p.ExitCode+".");
+                    }
+                }
+                aiLifetime.Token.ThrowIfCancellationRequested();
+                if(!await ModelServer()&&File.Exists(OllamaExe()))using(Process.Start(new ProcessStartInfo(OllamaExe(),"serve"){UseShellExecute=false,CreateNoWindow=true})){}
+                for(int i=0;i<20&&!await ModelServer();i++)await Task.Delay(500,aiLifetime.Token);
+            }
+            aiResult.Text="Downloading Qwen 1.5B to this PC...";
+            using(var req=new HttpRequestMessage(HttpMethod.Post,"api/pull"){Content=JsonBody(new {model=localModel,stream=true})})
+            using(var res=await localHttp.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,aiLifetime.Token)){
+                res.EnsureSuccessStatusCode();bool complete=false;
+                using(var reader=new StreamReader(await res.Content.ReadAsStreamAsync())){string line;
+                    while((line=await reader.ReadLineAsync())!=null){aiLifetime.Token.ThrowIfCancellationRequested();var item=codec.Deserialize<Dictionary<string,object>>(line);
+                        if(item.ContainsKey("error"))throw new Exception(Convert.ToString(item["error"]));var status=Convert.ToString(item["status"]);complete=status=="success";
+                        aiResult.Text=status+(item.ContainsKey("completed")&&item.ContainsKey("total")&&Convert.ToDouble(item["total"])>0?"  "+(100*Convert.ToDouble(item["completed"])/Convert.ToDouble(item["total"])).ToString("0")+"%":"");}}
+                if(!complete)throw new IOException("Download interrupted. Click Enable offline AI to resume.");
+            }
+            assistantMode.SelectedIndex=1;aiResult.Text="Offline AI is ready. Requests in this mode stay on this PC.";
+        }catch(Exception e){if(!closing)aiResult.Text=e.Message;}finally{aiBusy=false;if(!closing)AiButtons();}
+    }
+    StringContent JsonBody(object o){return new StringContent(codec.Serialize(o),Encoding.UTF8,"application/json");}
+    async Task<string> OfflineAsk(string prompt){
+        string guide="Return one JSON object. For a question answer with {\"action\":\"answer\",\"answer\":\"...\"}. For a current setting query use {\"action\":\"read\",\"setting\":\"...\"}. Only for explicit commands use {\"action\":\"set\",\"setting\":\"...\",\"value\":\"...\"}. Supported settings: apps_theme, windows_theme (dark/light), file_extensions, hidden_files (show/hide), pointer_speed (1-20), keyboard_repeat_speed (0-31), keyboard_repeat_delay (0-3), device_color (#RRGGBB). Ask for clarification if unclear. Never invent a system reading or claim you applied a change.";
+        using(var body=JsonBody(new {model=localModel,stream=false,format="json",keep_alive="2m",messages=new[]{new {role="system",content=guide},new {role="user",content=prompt}},options=new {temperature=0,num_predict=300}}))
+        using(var res=await localHttp.PostAsync("api/chat",body,aiLifetime.Token)){
+            if(!res.IsSuccessStatusCode)throw new Exception("Offline model unavailable. Click Enable offline AI.");
+            var obj=codec.Deserialize<Dictionary<string,object>>(await res.Content.ReadAsStringAsync());var msg=(Dictionary<string,object>)obj["message"];
+            var v=codec.Deserialize<Dictionary<string,string>>((string)msg["content"]);string act=v["action"];
+            if(act=="answer")return v["answer"];
+            if(act=="read")return LocalResult(CheckedName(v["setting"]),null);
+            if(act=="set")return ApplyRemember(GeminiClient.Change.Parse(v["setting"],v["value"]));
+            throw new FormatException("The offline model could not interpret this request.");
+        }
+    }
+    static string CheckedName(string s){if(Array.IndexOf(GeminiClient.Settings,s)<0)throw new FormatException("Unsupported setting.");return s;}
+}
+
+
+// ===== LocalAssistant.cs =====
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+partial class PanelApp {
+    readonly Stack<GeminiClient.Change> undoChanges=new Stack<GeminiClient.Change>();
+    static readonly Dictionary<string,string> Terms=new Dictionary<string,string>{
+        {"file extensions","file_extensions"},{"file name extensions","file_extensions"},{"hidden files","hidden_files"},{"pointer speed","pointer_speed"},{"mouse speed","pointer_speed"},
+        {"keyboard repeat speed","keyboard_repeat_speed"},{"keyboard repeat delay","keyboard_repeat_delay"},{"app theme","apps_theme"},{"apps theme","apps_theme"},{"windows theme","windows_theme"},{"device color","device_color"}};
+    string ReadSetting(string setting){
+        if(!GeminiClient.Settings.Contains(setting))throw new ArgumentException("Unknown setting");
+        if(setting=="device_color")return "#"+lightColor.R.ToString("X2")+lightColor.G.ToString("X2")+lightColor.B.ToString("X2");
+        if(setting=="pointer_speed"||setting.StartsWith("keyboard_")){int value;uint query=setting=="pointer_speed"?0x70u:setting=="keyboard_repeat_speed"?0x0au:0x16u;
+            if(!ReadParameter(query,0,out value,0))throw new Win32Exception();return value.ToString(CultureInfo.InvariantCulture);}
+        bool theme=setting.EndsWith("theme");string path=theme?@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize":@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+        string key=setting=="apps_theme"?"AppsUseLightTheme":setting=="windows_theme"?"SystemUsesLightTheme":setting=="file_extensions"?"HideFileExt":"Hidden";
+        int v=Convert.ToInt32(Registry.GetValue(path,key,setting=="hidden_files"?2:1)??(setting=="hidden_files"?2:1));
+        return theme?(v==0?"dark":"light"):setting=="file_extensions"?(v==0?"show":"hide"):(v==1?"show":"hide");
+    }
+    string ApplyRemember(GeminiClient.Change c){
+        var before=GeminiClient.Change.Parse(c.Setting,ReadSetting(c.Setting));
+        var result=ApplySetting(c);
+        if(before.Value!=c.Value&&(c.Setting!="device_color"||result.StartsWith("Applied")))undoChanges.Push(before);
+        return result;
+    }
+    string UndoSetting(){
+        if(undoChanges.Count==0)return "No assistant changes to undo in this session.";
+        var prev=undoChanges.Peek();var result=ApplySetting(prev);
+        if(prev.Setting!="device_color"||result.StartsWith("Applied"))undoChanges.Pop();
+        return result;
+    }
+    static bool LocalIntent(string input,out string name,out string value){
+        name=value=null;string q=Regex.Replace(input.ToLowerInvariant().Replace((char)0x2019,(char)39).Trim().TrimEnd('.','?','!'),@"\s+"," ");
+        q=Regex.Replace(q,@"^(please |can you |could you )","").Trim();
+        q=Regex.Replace(q,@"^turn on (dark|light) mode$","switch apps to $1 mode");
+        if(Regex.IsMatch(q,@"^(what are|what is the purpose of) (file extensions|file name extensions)$")){name="explain_extensions";return true;}
+        if(q=="undo"||q=="undo last change"){name="undo";return true;}
+        if(Regex.IsMatch(q,@"^(clean up|optimize|fix) (my |this )?(pc|computer)$")){name="clarify";return true;}
+        if(Regex.IsMatch(q,@"^make (my |the )?(mouse|pointer) (faster|slower)$")){name="relative";value=q.EndsWith("faster")?"1":"-1";return true;}
+        var m=Regex.Match(q,@"^(show|hide) (?:the )?(file extensions|file name extensions|hidden files)$");
+        if(m.Success){name=Terms[m.Groups[2].Value];value=m.Groups[1].Value;return true;}
+        m=Regex.Match(q,@"^(?:set|switch|turn) (?:my |the )?(?:(apps?|windows) (?:theme )?(?:to )?)?(dark|light) mode(?: on)?$");
+        if(m.Success){name=m.Groups[1].Value=="windows"?"windows_theme":"apps_theme";value=m.Groups[2].Value;return true;}
+        foreach(var pair in Terms){string term=Regex.Escape(pair.Key);
+            if(Regex.IsMatch(q,@"^(?:(?:what(?:'s| is)|check|read|get) (?:my |the |current )?|(?:are|is) (?:my |the )?)"+term+@"(?: set to| turned on| enabled| visible| shown)?$")){name=pair.Value;return true;}
+            m=Regex.Match(q,@"^set (?:my |the )?"+term+@" (?:to )?([-0-9]+|dark|light|#[a-f0-9]{6})$");if(m.Success){name=pair.Value;value=m.Groups[1].Value;return true;}
+        }
+        return false;
+    }
+    string LocalResult(string setting,string value){
+        if(setting=="undo")return UndoSetting();
+        if(setting=="clarify")return "What would you like to change: File Explorer, appearance, mouse, or keyboard?";
+        if(setting=="explain_extensions")return "A file extension is the ending of a filename, such as .png or .pdf. It identifies the file format.";
+        if(setting=="relative"){value=Math.Max(1,Math.Min(20,int.Parse(ReadSetting("pointer_speed"))+int.Parse(value))).ToString();setting="pointer_speed";}
+        if(value==null)return (setting=="device_color"?"Panel lighting target":setting.Replace('_',' '))+" = "+ReadSetting(setting)+".";
+        return ApplyRemember(GeminiClient.Change.Parse(setting,value));
+    }
+}
+
+
+// ===== Setup.cs =====
+using System;
+using System.IO;
+using System.Reflection;
+using System.Diagnostics;
+using System.Windows.Forms;
+[assembly:AssemblyTitle("Pulse Panel Setup")]
+[assembly:AssemblyProduct("Pulse Panel")]
+[assembly:AssemblyVersion("1.7.0.0")]
+class Setup {
+    [STAThread] static int Main(){
+        Application.EnableVisualStyles();
+        if(MessageBox.Show("Install or update Pulse Panel 1.7 for all users on this PC?\n\nWindows will request administrator permission. You can remove Pulse Panel later in Settings > Apps.","Pulse Panel Setup",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
+        string path=Path.Combine(Path.GetTempPath(),"PulsePanel-"+Guid.NewGuid().ToString("N")+".msi");
+        try{
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
+            using(var dest=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))stream.CopyTo(dest);
+            using(var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"msiexec.exe"),"/i \""+path+"\" /qb /norestart"){UseShellExecute=true,Verb="runas"})){
+                p.WaitForExit();int code=p.ExitCode;
+                if(code==0||code==3010)MessageBox.Show("Installation complete. Open Pulse Panel from the Start menu.","Pulse Panel Setup");
+                else if(code!=1602)MessageBox.Show("Windows Installer returned code "+code+".","Pulse Panel Setup");
+                return code;
+            }
+        }catch(Exception ex){MessageBox.Show(ex.Message,"Pulse Panel Setup");return 1;}
+        finally{try{File.Delete(path);}catch(IOException){}}
+    }
+}
